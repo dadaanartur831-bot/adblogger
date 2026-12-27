@@ -1,9 +1,7 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8.2)
-//  + фикс меню (открывается и закрывается)
-//  + платформы (YouTube, TikTok, Telegram, Twitch и т.д.)
-//  + ссылка на канал
-//  + контакты: только dadaan981@gmail.com
+//  AdBlogger — всё в одном файле (v8.5)
+//  Улучшения: тёмная тема, анимации, рейтинги, жалобы,
+//  рефералы, промокоды, статусы прочтения, CSV-экспорт, SEO
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -24,6 +22,7 @@ const FREE_LEADS_LIMIT = 3;
 const SITE_URL = process.env.SITE_URL || `http://localhost:${PORT}`;
 const SUPPORT_EMAIL = 'dadaan981@gmail.com';
 const PLATFORMS = ['YouTube', 'TikTok', 'Instagram', 'Telegram', 'Twitch', 'VK', 'Дзен'];
+const PROMO_CODES = { 'START2026': 10, 'WELCOME': 15 };
 
 const dataDir = fs.existsSync('/data') ? '/data' : path.join(__dirname, 'data');
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir);
@@ -46,6 +45,9 @@ db.exec(`
     reset_expires TEXT,
     last_read_message_id INTEGER DEFAULT 0,
     last_read_lead_at TEXT,
+    referral_code TEXT,
+    referred_by INTEGER,
+    theme TEXT DEFAULT 'light',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS bloggers (
@@ -62,6 +64,8 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'pending',
     tariff TEXT NOT NULL DEFAULT 'free',
     tariff_until TEXT,
+    rating REAL DEFAULT 0,
+    reviews INTEGER DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS leads (
@@ -82,6 +86,7 @@ db.exec(`
     lead_id INTEGER NOT NULL,
     sender TEXT NOT NULL,
     text TEXT NOT NULL,
+    read_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS support (
@@ -90,6 +95,24 @@ db.exec(`
     email TEXT NOT NULL,
     message TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'new',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reporter_id INTEGER,
+    target_type TEXT NOT NULL,
+    target_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id INTEGER NOT NULL,
+    blogger_id INTEGER NOT NULL,
+    brand_user_id INTEGER,
+    rating INTEGER NOT NULL,
+    text TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS logs (
@@ -119,7 +142,13 @@ ensureColumn('users', 'verify_note', 'TEXT');
 ensureColumn('users', 'email_verified', 'INTEGER DEFAULT 0');
 ensureColumn('users', 'reset_token', 'TEXT');
 ensureColumn('users', 'reset_expires', 'TEXT');
+ensureColumn('users', 'referral_code', 'TEXT');
+ensureColumn('users', 'referred_by', 'INTEGER');
+ensureColumn('users', 'theme', "TEXT DEFAULT 'light'");
+ensureColumn('bloggers', 'rating', 'REAL DEFAULT 0');
+ensureColumn('bloggers', 'reviews', 'INTEGER DEFAULT 0');
 ensureColumn('leads', 'commission_paid', 'INTEGER DEFAULT 0');
+ensureColumn('messages', 'read_at', 'TEXT');
 
 app.use(express.json());
 app.use(cookieParser());
@@ -173,7 +202,7 @@ setTimeout(backupDb, 10000);
   const pass = 'Admin12345';
   if (!db.prepare('SELECT id FROM users WHERE email=?').get(email)) {
     const hash = await bcrypt.hash(pass, 10);
-    db.prepare("INSERT INTO users (role,email,password_hash,name,email_verified) VALUES ('superadmin',?,?,?,1)").run(email, hash, 'Главный администратор');
+    db.prepare("INSERT INTO users (role,email,password_hash,name,email_verified,referral_code) VALUES ('superadmin',?,?,?,1,?)").run(email, hash, 'Главный администратор', 'ADMINREF');
     console.log('Создан админ: admin@adblogger.local / Admin12345');
   }
 })();
@@ -198,18 +227,24 @@ function admin(req, res, next) {
 
 app.post('/api/register', async (req, res) => {
   if (!rateLimit(clientIp(req), 'register', 10)) return res.status(429).json({ error: 'Слишком много попыток' });
-  const { role, email, password, name } = req.body;
+  const { role, email, password, name, ref } = req.body;
   if (!['blogger','brand'].includes(role)) return res.status(400).json({ error: 'Неверная роль' });
   if (!email || !password || !name) return res.status(400).json({ error: 'Заполните поля' });
   if (password.length < 6) return res.status(400).json({ error: 'Пароль минимум 6 символов' });
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'Некорректный email' });
   if (db.prepare('SELECT id FROM users WHERE email=?').get(email)) return res.status(400).json({ error: 'Email занят' });
   const hash = await bcrypt.hash(password, 10);
-  const info = db.prepare('INSERT INTO users (role,email,password_hash,name,email_verified) VALUES (?,?,?,?,1)').run(role, email, hash, name);
+  const myCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+  let referredBy = null;
+  if (ref) {
+    const r = db.prepare('SELECT id FROM users WHERE referral_code=?').get(ref.toUpperCase());
+    if (r) referredBy = r.id;
+  }
+  const info = db.prepare('INSERT INTO users (role,email,password_hash,name,email_verified,referral_code,referred_by) VALUES (?,?,?,?,1,?,?)').run(role, email, hash, name, myCode, referredBy);
   const u = { id: info.lastInsertRowid, role, email, name };
   setCookie(res, signToken(u));
-  log(u.id, name, 'register', `role=${role}`);
-  res.json({ ok: true, user: u });
+  log(u.id, name, 'register', `role=${role}, ref=${ref||''}`);
+  res.json({ ok: true, user: u, referral_code: myCode });
 });
 
 app.post('/api/login', async (req, res) => {
@@ -222,7 +257,14 @@ app.post('/api/login', async (req, res) => {
 });
 
 app.post('/api/logout', (req, res) => { res.clearCookie('auth'); res.json({ ok: true }); });
-app.get('/api/me', auth, (req, res) => { res.json({ user: db.prepare('SELECT id,role,email,name FROM users WHERE id=?').get(req.user.id) }); });
+app.get('/api/me', auth, (req, res) => { res.json({ user: db.prepare('SELECT id,role,email,name,referral_code,theme FROM users WHERE id=?').get(req.user.id) }); });
+
+app.post('/api/theme', auth, (req, res) => {
+  const { theme } = req.body;
+  if (!['light','dark'].includes(theme)) return res.status(400).json({ error: 'Тема?' });
+  db.prepare('UPDATE users SET theme=? WHERE id=?').run(theme, req.user.id);
+  res.json({ ok: true });
+});
 
 app.post('/api/change-password', auth, async (req, res) => {
   const { old_password, new_password } = req.body;
@@ -279,10 +321,11 @@ app.get('/api/bloggers', (req, res) => {
   if (platform) { where.push('platform=?'); params.push(platform); }
   if (min_price) { where.push('price>=?'); params.push(Number(min_price)); }
   if (max_price) { where.push('price<=?'); params.push(Number(max_price)); }
-  let order = "CASE tariff WHEN 'featured' THEN 0 WHEN 'top' THEN 1 ELSE 2 END, id DESC";
+  let order = "CASE tariff WHEN 'featured' THEN 0 WHEN 'top' THEN 1 ELSE 2 END, rating DESC, id DESC";
   if (sort==='price_asc') order='price ASC';
   if (sort==='price_desc') order='price DESC';
   if (sort==='audience_desc') order='audience DESC';
+  if (sort==='rating_desc') order='rating DESC';
   const wsql = 'WHERE ' + where.join(' AND ');
   const total = db.prepare(`SELECT COUNT(*) c FROM bloggers ${wsql}`).get(...params).c;
   const offset = (Number(page)-1)*Number(limit);
@@ -349,7 +392,8 @@ function canAccessLead(req, res, next) {
 }
 app.get('/api/leads/:id/messages', auth, canAccessLead, (req, res) => {
   const brand = db.prepare('SELECT id,name,verified,big_brand,website FROM users WHERE id=?').get(req.lead.brand_user_id);
-  res.json({ lead: req.lead, messages: db.prepare('SELECT * FROM messages WHERE lead_id=? ORDER BY id').all(req.lead.id), sender: req.sender, brand });
+  const msgs = db.prepare('SELECT * FROM messages WHERE lead_id=? ORDER BY id').all(req.lead.id);
+  res.json({ lead: req.lead, messages: msgs, sender: req.sender, brand });
 });
 app.post('/api/leads/:id/messages', auth, canAccessLead, (req, res) => {
   const { text } = req.body;
@@ -357,14 +401,18 @@ app.post('/api/leads/:id/messages', auth, canAccessLead, (req, res) => {
   db.prepare('INSERT INTO messages (lead_id,sender,text) VALUES (?,?,?)').run(req.lead.id, req.sender, text.trim());
   res.json({ ok: true });
 });
+app.post('/api/leads/:id/read', auth, canAccessLead, (req, res) => {
+  db.prepare("UPDATE messages SET read_at=datetime('now') WHERE lead_id=? AND sender != ? AND read_at IS NULL").run(req.lead.id, req.sender);
+  res.json({ ok: true });
+});
 
 app.get('/api/cabinet', auth, (req, res) => {
   if (req.user.role === 'blogger') {
     const b = db.prepare('SELECT * FROM bloggers WHERE user_id=?').get(req.user.id);
-    if (!b) return res.json({ blogger: null, leads: [] });
-    res.json({ blogger: b, leads: db.prepare('SELECT l.*, b.name AS blogger_name FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.blogger_id=? ORDER BY l.id DESC').all(b.id) });
+    if (!b) return res.json({ blogger: null, leads: [], referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code });
+    res.json({ blogger: b, leads: db.prepare('SELECT l.*, b.name AS blogger_name FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.blogger_id=? ORDER BY l.id DESC').all(b.id), referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code });
   }
-  res.json({ leads: db.prepare('SELECT l.*, b.name AS blogger_name FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.brand_user_id=? ORDER BY l.id DESC').all(req.user.id) });
+  res.json({ leads: db.prepare('SELECT l.*, b.name AS blogger_name FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.brand_user_id=? ORDER BY l.id DESC').all(req.user.id), referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code });
 });
 
 app.post('/api/support', (req, res) => {
@@ -373,6 +421,29 @@ app.post('/api/support', (req, res) => {
   if (!email || !message) return res.status(400).json({ error: 'Заполните поля' });
   db.prepare('INSERT INTO support (name,email,message) VALUES (?,?,?)').run(name||'', email, message);
   res.json({ ok: true });
+});
+
+app.post('/api/reports', auth, (req, res) => {
+  const { target_type, target_id, reason } = req.body;
+  if (!target_type || !target_id || !reason) return res.status(400).json({ error: 'Заполните поля' });
+  db.prepare('INSERT INTO reports (reporter_id,target_type,target_id,reason) VALUES (?,?,?,?)').run(req.user.id, target_type, Number(target_id), reason);
+  res.json({ ok: true });
+});
+
+app.post('/api/reviews', auth, (req, res) => {
+  if (req.user.role !== 'brand') return res.status(403).json({ error: 'Только для брендов' });
+  const { lead_id, rating, text } = req.body;
+  if (!lead_id || !rating || rating < 1 || rating > 5) return res.status(400).json({ error: 'Оценка 1–5' });
+  const lead = db.prepare('SELECT * FROM leads WHERE id=? AND brand_user_id=? AND status=?').get(lead_id, req.user.id, 'done');
+  if (!lead) return res.status(400).json({ error: 'Можно оценить только завершённую сделку' });
+  db.prepare('INSERT INTO reviews (lead_id,blogger_id,brand_user_id,rating,text) VALUES (?,?,?,?,?)').run(lead_id, lead.blogger_id, req.user.id, Number(rating), text || '');
+  const agg = db.prepare('SELECT AVG(rating) r, COUNT(*) c FROM reviews WHERE blogger_id=?').get(lead.blogger_id);
+  db.prepare('UPDATE bloggers SET rating=?, reviews=? WHERE id=?').run(agg.r, agg.c, lead.blogger_id);
+  res.json({ ok: true, rating: agg.r, reviews: agg.c });
+});
+
+app.get('/api/bloggers/:id/reviews', (req, res) => {
+  res.json(db.prepare('SELECT rating, text, created_at FROM reviews WHERE blogger_id=? ORDER BY id DESC LIMIT 20').all(req.params.id));
 });
 
 app.get('/api/notifications', auth, (req, res) => {
@@ -391,10 +462,12 @@ app.get('/api/notifications', auth, (req, res) => {
   }
   const pending = db.prepare("SELECT COUNT(*) c FROM bloggers WHERE status='pending'").get().c;
   const support = db.prepare("SELECT COUNT(*) c FROM support WHERE status='new'").get().c;
+  const reports = db.prepare("SELECT COUNT(*) c FROM reports WHERE status='new'").get().c;
   const items = [];
   if (pending) items.push({ type: 'pending', text: `${pending} заявок на проверку`, created_at: new Date().toISOString() });
   if (support) items.push({ type: 'support', text: `${support} обращений в поддержку`, created_at: new Date().toISOString() });
-  res.json({ items, count: pending + support });
+  if (reports) items.push({ type: 'report', text: `${reports} жалоб`, created_at: new Date().toISOString() });
+  res.json({ items, count: pending + support + reports });
 });
 app.post('/api/notifications/read', auth, (req, res) => {
   const max = db.prepare('SELECT COALESCE(MAX(id),0) m FROM messages').get().m;
@@ -437,36 +510,63 @@ app.get('/api/admin/stats', admin, (req, res) => {
     totalCommission: db.prepare("SELECT COALESCE(SUM(commission),0) s FROM leads WHERE status='done'").get().s,
     paidBloggers: db.prepare("SELECT COUNT(*) c FROM bloggers WHERE tariff!='free'").get().c,
     supportNew: db.prepare("SELECT COUNT(*) c FROM support WHERE status='new'").get().c,
+    reportsNew: db.prepare("SELECT COUNT(*) c FROM reports WHERE status='new'").get().c,
     totalBrands: db.prepare("SELECT COUNT(*) c FROM users WHERE role='brand'").get().c,
     totalUsers: db.prepare("SELECT COUNT(*) c FROM users").get().c
   });
 });
 app.get('/api/admin/support', admin, (req, res) => res.json(db.prepare('SELECT * FROM support ORDER BY id DESC').all()));
 app.post('/api/admin/support/:id/close', admin, (req, res) => { db.prepare("UPDATE support SET status='closed' WHERE id=?").run(req.params.id); res.json({ ok: true }); });
+app.get('/api/admin/reports', admin, (req, res) => res.json(db.prepare('SELECT * FROM reports ORDER BY id DESC').all()));
+app.post('/api/admin/reports/:id/close', admin, (req, res) => { db.prepare("UPDATE reports SET status='closed' WHERE id=?").run(req.params.id); res.json({ ok: true }); });
 app.post('/api/admin/backup', admin, (req, res) => { backupDb(); res.json({ ok: true, note: 'Бэкап запущен' }); });
+app.get('/api/admin/export/leads.csv', admin, (req, res) => {
+  const rows = db.prepare('SELECT l.id, l.brand_name, b.name AS blogger, l.budget, l.status, l.commission, l.created_at FROM leads l JOIN bloggers b ON b.id=l.blogger_id ORDER BY l.id DESC').all();
+  const header = 'ID,Бренд,Блогер,Бюджет,Статус,Комиссия,Дата\n';
+  const csv = header + rows.map(r => `${r.id},"${(r.brand_name||'').replace(/"/g,'""')}","${(r.blogger||'').replace(/"/g,'""')}",${r.budget||0},${r.status},${r.commission||0},${r.created_at}`).join('\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="leads.csv"');
+  res.send('\uFEFF' + csv);
+});
+app.get('/api/admin/export/bloggers.csv', admin, (req, res) => {
+  const rows = db.prepare('SELECT id, name, niche, platform, audience, price, status, tariff, created_at FROM bloggers ORDER BY id DESC').all();
+  const header = 'ID,Имя,Ниша,Платформа,Аудитория,Цена,Статус,Тариф,Дата\n';
+  const csv = header + rows.map(r => `${r.id},"${(r.name||'').replace(/"/g,'""')}","${(r.niche||'').replace(/"/g,'""')}","${(r.platform||'').replace(/"/g,'""')}",${r.audience},${r.price},${r.status},${r.tariff},${r.created_at}`).join('\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="bloggers.csv"');
+  res.send('\uFEFF' + csv);
+});
 app.post('/api/pay', auth, (req, res) => res.json({ error: 'Оплата скоро. Сейчас сайт бесплатный.' }));
 
 // ============================================================
-//  СТИЛИ
+//  СТИЛИ (тёмная тема + анимации + мобильный фикс)
 // ============================================================
 const STYLE = `
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='6' fill='%232563eb'/><path d='M12 4l2.4 5.6L20 10.2l-4.3 3.8 1.3 6.1L12 16.9 7 20.1l1.3-6.1L4 10.2l5.6-.6z' fill='white'/></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-  :root{--ink:#0f1b2d;--muted:#64748b;--bg:#f1f5f9;--a1:#2563eb;--a2:#f97316;--soft:#e0ecff;--card:#fff;--radius:20px;--shadow:0 10px 40px rgba(15,27,45,.08);--shadow-hover:0 20px 60px rgba(37,99,235,.22);}
+  :root{--ink:#0f1b2d;--muted:#64748b;--bg:#f1f5f9;--a1:#2563eb;--a2:#f97316;--soft:#e0ecff;--card:#fff;--radius:20px;--shadow:0 10px 40px rgba(15,27,45,.08);--shadow-hover:0 20px 60px rgba(37,99,235,.22);--border:#e2e8f0;--input:#fff;}
+  body.dark{--ink:#e2e8f0;--muted:#94a3b8;--bg:#0b1220;--soft:#1e293b;--card:#111c2e;--shadow:0 10px 40px rgba(0,0,0,.5);--shadow-hover:0 20px 60px rgba(37,99,235,.35);--border:#1e293b;--input:#0f1b2d;}
   *{box-sizing:border-box;margin:0;padding:0}
-  html{-webkit-text-size-adjust:100%}
-  body{font-family:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:radial-gradient(1000px 500px at 85% -10%, rgba(37,99,235,.14), transparent 60%),radial-gradient(800px 400px at -10% 10%, rgba(249,115,22,.12), transparent 55%),var(--bg);color:var(--ink);line-height:1.55;-webkit-font-smoothing:antialiased;min-height:100vh;overflow-x:hidden}
+  html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+  body{font-family:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:radial-gradient(1000px 500px at 85% -10%, rgba(37,99,235,.14), transparent 60%),radial-gradient(800px 400px at -10% 10%, rgba(249,115,22,.12), transparent 55%),var(--bg);color:var(--ink);line-height:1.55;-webkit-font-smoothing:antialiased;min-height:100vh;overflow-x:hidden;transition:background .3s,color .3s}
   a{color:var(--a1);text-decoration:none}
   h1,h2,.logo,.hero h2,.price{font-family:'Manrope','Inter',sans-serif;letter-spacing:-.6px}
   main{max-width:1180px;margin:0 auto;padding:32px 22px 96px}
-  .btn{background:linear-gradient(135deg,var(--a1) 0%,#3b82f6 55%,var(--a2) 130%);color:#fff;border:none;padding:13px 24px;border-radius:14px;cursor:pointer;font-weight:700;font-family:'Manrope',inherit;font-size:14px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:transform .15s,box-shadow .2s;box-shadow:0 8px 24px rgba(37,99,235,.32)}
+  @keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
+  @keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-6px)}}
+  @keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
+  .card,.step,.price-card{animation:fadeUp .5s cubic-bezier(.22,.9,.3,1) both}
+  .btn{background:linear-gradient(135deg,var(--a1) 0%,#3b82f6 55%,var(--a2) 130%);color:#fff;border:none;padding:13px 24px;border-radius:14px;cursor:pointer;font-weight:700;font-family:'Manrope',inherit;font-size:14px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:transform .15s,box-shadow .2s;box-shadow:0 8px 24px rgba(37,99,235,.32);position:relative;overflow:hidden}
+  .btn::before{content:'';position:absolute;inset:0;background:linear-gradient(120deg,transparent 30%,rgba(255,255,255,.25) 50%,transparent 70%);background-size:200% 100%;opacity:0;transition:opacity .3s}
   .btn:hover{transform:translateY(-2px);box-shadow:0 14px 34px rgba(37,99,235,.42)}
-  .btn-outline{background:#fff;color:var(--a1);border:1.5px solid var(--a1);box-shadow:none}
+  .btn:hover::before{opacity:1;animation:shimmer 1.2s linear}
+  .btn-outline{background:var(--card);color:var(--a1);border:1.5px solid var(--a1);box-shadow:none}
   .btn-outline:hover{background:var(--soft)}
   .btn-small{padding:8px 14px;font-size:12px;border-radius:11px}
-  .btn-danger{background:#fff;color:#e5484d;border:1.5px solid #e5484d;box-shadow:none}
-  .card{background:var(--card);border-radius:var(--radius);padding:24px;box-shadow:var(--shadow);margin-bottom:16px;border:1px solid rgba(37,99,235,.06);transition:transform .25s,box-shadow .25s}
+  .btn-danger{background:var(--card);color:#e5484d;border:1.5px solid #e5484d;box-shadow:none}
+  .card{background:var(--card);border-radius:var(--radius);padding:24px;box-shadow:var(--shadow);margin-bottom:16px;border:1px solid var(--border);transition:transform .25s,box-shadow .25s,background .3s}
   .card-hover:hover{transform:translateY(-6px);box-shadow:var(--shadow-hover)}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:22px}
   .meta{font-size:13px;color:var(--muted)}
@@ -474,50 +574,54 @@ const STYLE = `
   .tag.pending{background:#fef3c7;color:#92400e}
   .tag.ok{background:#dcfce7;color:#166534}
   .price{font-weight:800;font-size:19px;font-family:'Manrope',sans-serif}
-  input,textarea,select{padding:13px 14px;border:1.5px solid #e2e8f0;border-radius:13px;font-family:inherit;font-size:14px;background:#fff;color:var(--ink);transition:border-color .15s,box-shadow .15s;width:100%}
+  input,textarea,select{padding:13px 14px;border:1.5px solid var(--border);border-radius:13px;font-family:inherit;font-size:14px;background:var(--input);color:var(--ink);transition:border-color .15s,box-shadow .15s;width:100%}
   input:focus,textarea:focus,select:focus{outline:none;border-color:var(--a1);box-shadow:0 0 0 3px rgba(37,99,235,.15)}
   h1{font-size:34px;margin-bottom:18px}
   h2{font-size:22px;margin:28px 0 16px}
-  .hero{text-align:center;padding:70px 24px;border-radius:30px;margin-bottom:38px;background:radial-gradient(circle at 20% 20%, rgba(37,99,235,.22), transparent 45%),radial-gradient(circle at 82% 0%, rgba(249,115,22,.20), transparent 45%),linear-gradient(135deg,#fff 0%,#eef4ff 100%);box-shadow:0 16px 50px rgba(15,27,45,.10);border:1px solid rgba(37,99,235,.08)}
+  .hero{text-align:center;padding:70px 24px;border-radius:30px;margin-bottom:38px;background:radial-gradient(circle at 20% 20%, rgba(37,99,235,.22), transparent 45%),radial-gradient(circle at 82% 0%, rgba(249,115,22,.20), transparent 45%),linear-gradient(135deg,var(--card) 0%,var(--soft) 100%);box-shadow:0 16px 50px rgba(15,27,45,.10);border:1px solid var(--border)}
   .hero h2{font-size:clamp(28px,5.5vw,48px);line-height:1.08;margin-bottom:16px;background:linear-gradient(135deg,#0f1b2d 0%,#2563eb 55%,#f97316 110%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+  body.dark .hero h2{background:linear-gradient(135deg,#fff 0%,#60a5fa 55%,#fb923c 110%);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
   .hero p{color:var(--muted);max-width:640px;margin:0 auto 26px;font-size:clamp(14px,2vw,17px)}
   .hero .cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
   .steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:22px;margin-bottom:38px}
-  .step{background:#fff;padding:26px;border-radius:20px;box-shadow:var(--shadow);border:1px solid rgba(37,99,235,.06);transition:transform .25s,box-shadow .25s;position:relative;overflow:hidden}
+  .step{background:var(--card);padding:26px;border-radius:20px;box-shadow:var(--shadow);border:1px solid var(--border);transition:transform .25s,box-shadow .25s;position:relative;overflow:hidden}
   .step::before{content:'';position:absolute;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,var(--a1),var(--a2));transform:scaleX(0);transform-origin:left;transition:transform .4s}
   .step:hover{transform:translateY(-8px);box-shadow:var(--shadow-hover)}
   .step:hover::before{transform:scaleX(1)}
-  .step .ic{width:48px;height:48px;border-radius:14px;background:linear-gradient(135deg,var(--soft),#fff5eb);display:grid;place-items:center;font-size:22px;margin-bottom:14px}
+  .step .ic{width:48px;height:48px;border-radius:14px;background:linear-gradient(135deg,var(--soft),var(--card));display:grid;place-items:center;font-size:22px;margin-bottom:14px}
   .step h3{color:var(--a1);margin-bottom:6px;font-size:16px}
   .step p{font-size:14px;color:var(--muted)}
   .avatar{width:58px;height:58px;border-radius:18px;background:linear-gradient(135deg,var(--a1),var(--a2));color:#fff;display:grid;place-items:center;font-weight:800;font-size:22px;box-shadow:0 8px 22px rgba(37,99,235,.35)}
-  .badge-featured{border:1.5px solid var(--a1);background:linear-gradient(180deg,#eff6ff,#fff 45%)}
-  .badge-top{border:1.5px solid var(--a2);background:linear-gradient(180deg,#fff7ed,#fff 45%)}
+  .badge-featured{border:1.5px solid var(--a1);background:linear-gradient(180deg,var(--soft),var(--card) 45%)}
+  .badge-top{border:1.5px solid var(--a2);background:linear-gradient(180deg,#fff7ed,var(--card) 45%)}
+  body.dark .badge-top{background:linear-gradient(180deg,#3a1d0b,var(--card) 45%)}
   .burger{display:none;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);color:#fff;width:42px;height:42px;border-radius:12px;cursor:pointer;font-size:18px;z-index:110}
   .notif-wrap{position:relative;display:inline-block}
   .notif-btn{position:relative;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);color:#fff;width:42px;height:42px;border-radius:12px;cursor:pointer;font-size:18px;display:grid;place-items:center}
   .notif-count{position:absolute;top:-5px;right:-5px;background:#e5484d;color:#fff;font-size:10px;min-width:18px;height:18px;border-radius:9px;display:none;align-items:center;justify-content:center;font-weight:700;padding:0 5px}
-  .notif-panel{display:none;position:absolute;right:0;top:115%;width:350px;max-height:450px;overflow-y:auto;background:#fff;color:var(--ink);border-radius:18px;box-shadow:0 30px 80px rgba(15,27,45,.35);padding:12px;z-index:200}
+  .notif-panel{display:none;position:absolute;right:0;top:115%;width:350px;max-height:450px;overflow-y:auto;background:var(--card);color:var(--ink);border-radius:18px;box-shadow:0 30px 80px rgba(15,27,45,.35);padding:12px;z-index:200;border:1px solid var(--border)}
   .notif-panel.open{display:block}
-  .notif-item{padding:11px 13px;border-bottom:1px solid #f1f5f9;border-radius:11px}
+  .notif-item{padding:11px 13px;border-bottom:1px solid var(--border);border-radius:11px}
   .notif-item .from{font-weight:700;font-size:12px;color:var(--a1)}
   .notif-item .text{font-size:13px;margin-top:2px}
   footer{background:linear-gradient(135deg,#0f1b2d 0%,#1e293b 100%);color:#94a3b8;padding:40px 24px;margin-top:60px;text-align:center;font-size:13px;border-top:3px solid var(--a2)}
   footer a{color:#94a3b8;margin:0 8px}
   footer a:hover{color:#fff}
-  .price-card{background:#fff;padding:28px;border-radius:20px;box-shadow:var(--shadow);border:1.5px solid transparent;transition:transform .25s,box-shadow .25s;position:relative;overflow:hidden}
+  .price-card{background:var(--card);padding:28px;border-radius:20px;box-shadow:var(--shadow);border:1.5px solid transparent;transition:transform .25s,box-shadow .25s;position:relative;overflow:hidden}
   .price-card:hover{transform:translateY(-8px);box-shadow:var(--shadow-hover);border-color:rgba(37,99,235,.25)}
   .price-card h3{margin-bottom:8px;font-size:14px;color:var(--muted);font-weight:600}
   .price-card .amount{font-size:32px;font-weight:800;margin:10px 0 18px;font-family:'Manrope',sans-serif;background:linear-gradient(135deg,#2563eb,#f97316);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
-  .price-card ul{list-style:none;font-size:14px;color:#475569}
+  .price-card ul{list-style:none;font-size:14px;color:var(--muted)}
   .price-card li{padding:6px 0 6px 24px;position:relative}
   .price-card li::before{content:'✓';position:absolute;left:0;color:var(--a1);font-weight:700}
   .pricing{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:22px;margin-bottom:28px}
+  .rating{color:#f59e0b;font-weight:700;font-size:14px}
+  .verified{color:#10b981;font-weight:700}
   @media (max-width:720px){
     .burger{display:block}
     header{padding:12px 14px !important}
-    #mainNav{display:none;position:absolute;top:100%;left:0;right:0;background:#1e293b;flex-direction:column;padding:12px;gap:8px;box-shadow:0 10px 30px rgba(0,0,0,.3);border-top:1px solid rgba(255,255,255,.1)}
-    #mainNav.open{display:flex}
+    #mainNav{display:none !important;position:absolute;top:100%;left:0;right:0;background:#1e293b;flex-direction:column;padding:12px;gap:8px;box-shadow:0 10px 30px rgba(0,0,0,.3);border-top:1px solid rgba(255,255,255,.1);z-index:105}
+    #mainNav.open{display:flex !important}
     #mainNav a{width:100%;text-align:center;padding:12px 14px !important;font-size:14px !important}
     #mainNav .notif-wrap{width:100%;display:flex;justify-content:center}
     .notif-panel{width:290px;right:50%;transform:translateX(50%)}
@@ -551,7 +655,7 @@ const STYLE = `
 
 const LOGO = `
 <div onclick="location.href='/'" style="display:flex;align-items:center;gap:10px;font-weight:800;font-size:21px;cursor:pointer;font-family:'Manrope',sans-serif;letter-spacing:-.5px;">
-  <span style="width:36px;height:36px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#f97316);display:grid;place-items:center;box-shadow:0 6px 18px rgba(37,99,235,.45);">
+  <span style="width:36px;height:36px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#f97316);display:grid;place-items:center;box-shadow:0 6px 18px rgba(37,99,235,.45);animation:float 4s ease-in-out infinite;">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><path d="M12 2l2.9 6.9L22 9.3l-5.5 4.8L18.2 22 12 18.2 5.8 22l1.7-7.9L2 9.3l7.1-.4z"/></svg>
   </span>
   Ad<span style="color:#f97316;">Blogger</span>
@@ -569,6 +673,7 @@ const HEADER = (user) => `
     <a href="/faq" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">FAQ</a>
     <a href="/contacts" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Контакты</a>
     ${user && ['superadmin','moderator'].includes(user.role) ? '<a href="/admin" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Админка</a>' : ''}
+    <button onclick="toggleTheme()" style="background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);color:#fff;width:42px;height:42px;border-radius:12px;cursor:pointer;font-size:18px;">🌙</button>
     ${user ? `
       <div class="notif-wrap">
         <button class="notif-btn" onclick="toggleNotif()">🔔<span class="notif-count" id="notifCount">0</span></button>
@@ -583,29 +688,35 @@ const HEADER = (user) => `
 </header>
 <style>
   @media (max-width:720px){
-    #mainNav{display:none;position:absolute;top:100%;left:0;right:0;background:#1e293b;flex-direction:column;padding:12px;gap:8px;box-shadow:0 10px 30px rgba(0,0,0,.3);border-top:1px solid rgba(255,255,255,.1)}
-    #mainNav.open{display:flex}
+    #mainNav{display:none !important;position:absolute;top:100%;left:0;right:0;background:#1e293b;flex-direction:column;padding:12px;gap:8px;box-shadow:0 10px 30px rgba(0,0,0,.3);border-top:1px solid rgba(255,255,255,.1);z-index:105}
+    #mainNav.open{display:flex !important}
     #mainNav a{width:100%;text-align:center;padding:12px 14px !important;font-size:14px !important}
   }
 </style>
 <script>
 function toggleMenu(){
-  const nav = document.getElementById('mainNav');
-  nav.classList.toggle('open');
+  var nav = document.getElementById('mainNav');
+  if (!nav) return;
+  if (nav.classList.contains('open')) nav.classList.remove('open');
+  else nav.classList.add('open');
 }
 document.addEventListener('click', function(e){
-  const nav = document.getElementById('mainNav');
-  const burger = document.querySelector('.burger');
-  if (nav && nav.classList.contains('open') && !nav.contains(e.target) && !burger.contains(e.target)) {
-    nav.classList.remove('open');
-  }
+  var nav = document.getElementById('mainNav');
+  var burger = document.querySelector('.burger');
+  if (nav && nav.classList.contains('open') && !nav.contains(e.target) && burger && !burger.contains(e.target)) nav.classList.remove('open');
 });
 document.querySelectorAll('#mainNav a').forEach(function(a){
-  a.addEventListener('click', function(){
-    const nav = document.getElementById('mainNav');
-    if (nav) nav.classList.remove('open');
-  });
+  a.addEventListener('click', function(){ var nav = document.getElementById('mainNav'); if (nav) nav.classList.remove('open'); });
 });
+function toggleTheme(){
+  var isDark = document.body.classList.toggle('dark');
+  try { fetch('/api/theme', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({theme:isDark?'dark':'light'})}); } catch(e){}
+  localStorage.setItem('adblogger_theme', isDark ? 'dark' : 'light');
+}
+(function(){
+  var saved = localStorage.getItem('adblogger_theme');
+  if (saved === 'dark') document.body.classList.add('dark');
+})();
 </script>`;
 
 const FOOTER = `
@@ -628,7 +739,7 @@ async function loadNotifs(){
   if(d.count>0){badge.style.display='flex';badge.textContent=d.count>99?'99+':d.count;}else{badge.style.display='none';}
   const list=document.getElementById('notifList'); if(!list)return;
   if(!d.items.length){list.innerHTML='<div style="padding:14px;text-align:center;color:#64748b;">Новых уведомлений нет</div>';return;}
-  list.innerHTML=d.items.map(i=>\`<div class="notif-item"><div class="from">\${esc(i.from_name||(i.type==='pending'?'Модерация':i.type==='support'?'Поддержка':'Уведомление'))}</div><div class="text">\${esc(i.text)}</div></div>\`).join('');
+  list.innerHTML=d.items.map(i=>\`<div class="notif-item"><div class="from">\${esc(i.from_name||(i.type==='pending'?'Модерация':i.type==='support'?'Поддержка':i.type==='report'?'Жалобы':'Уведомление'))}</div><div class="text">\${esc(i.text)}</div></div>\`).join('');
 }
 function toggleNotif(){notifOpen=!notifOpen;const p=document.getElementById('notifPanel');if(p)p.classList.toggle('open',notifOpen);if(notifOpen)loadNotifs();}
 async function markAllRead(){await fetch('/api/notifications/read',{method:'POST'});loadNotifs();}
@@ -636,8 +747,13 @@ document.addEventListener('click',e=>{if(!e.target.closest('.notif-wrap')){notif
 setInterval(loadNotifs,15000); loadNotifs();
 </script>`;
 
-function page(title, body, user = null) {
-  return `<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>${STYLE}</head><body>${HEADER(user)}${body}${FOOTER}${NOTIF_JS}</body></html>`;
+function page(title, body, user = null, description = '') {
+  return `<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title>
+<meta name="description" content="${description || 'AdBlogger — площадка для рекламы у блогеров. Бренды находят блогеров, блогеры получают заявки.'}">
+<meta property="og:title" content="${title}">
+<meta property="og:description" content="${description || 'Реклама у блогеров без посредников.'}">
+${STYLE}</head><body>${HEADER(user)}${body}${FOOTER}${NOTIF_JS}</body></html>`;
 }
 function getUser(req) { try { return jwt.verify(req.cookies.auth, JWT_SECRET); } catch { return null; } }
 
@@ -658,7 +774,7 @@ app.get('/', (req, res) => {
       <div class="step"><div class="ic">✨</div><h3>Для блогеров</h3><p>Заполните форму, укажите нишу, платформу и цену. После проверки карточка появится в каталоге.</p></div>
       <div class="step"><div class="ic">💸</div><h3>Комиссия 15%</h3><p>Мы берём процент только с состоявшихся сделок. Сейчас сайт бесплатный — оплата скоро.</p></div>
     </div>
-  </main>`, getUser(req)));
+  </main>`, getUser(req), 'AdBlogger — площадка для рекламы у блогеров без посредников.'));
 });
 
 // ---------- Каталог ----------
@@ -666,13 +782,13 @@ app.get('/catalog', (req, res) => {
   res.send(page(`Каталог — ${BRAND}`, `
   <main>
     <h1>Каталог блогеров</h1>
-    <div class="filters" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:22px;background:#fff;padding:16px;border-radius:20px;box-shadow:var(--shadow);">
+    <div class="filters" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:22px;background:var(--card);padding:16px;border-radius:20px;box-shadow:var(--shadow);">
       <input id="search" placeholder="Поиск..." />
       <select id="niche"><option value="">Все ниши</option></select>
       <select id="platform"><option value="">Все платформы</option></select>
       <input id="minPrice" type="number" placeholder="Цена от" style="width:100px" />
       <input id="maxPrice" type="number" placeholder="Цена до" style="width:100px" />
-      <select id="sort"><option value="new">Сначала новые</option><option value="price_asc">Цена ↑</option><option value="price_desc">Цена ↓</option><option value="audience_desc">Аудитория ↓</option></select>
+      <select id="sort"><option value="new">Сначала новые</option><option value="rating_desc">По рейтингу</option><option value="price_asc">Цена ↑</option><option value="price_desc">Цена ↓</option><option value="audience_desc">Аудитория ↓</option></select>
     </div>
     <div id="grid" class="grid"></div>
     <div id="pagination" style="display:flex;justify-content:center;gap:6px;margin-top:24px;"></div>
@@ -697,10 +813,11 @@ app.get('/catalog', (req, res) => {
       grid.innerHTML = d.items.map(b=>\`
         <div class=\"card card-hover \${b.tariff==='featured'?'badge-featured':b.tariff==='top'?'badge-top':''}\" onclick=\"location.href='/blogger/\${b.id}'\" style=\"cursor:pointer;\">
           <div class=\"avatar\">\${esc(b.name[0].toUpperCase())}</div>
-          <h3 style=\"margin:12px 0 8px;font-family:'Manrope',sans-serif;\">\${esc(b.name)}</h3>
+          <h3 style=\"margin:12px 0 8px;font-family:'Manrope',sans-serif;\">\${esc(b.name)} \${b.status==='approved'?'<span class=\"verified\" title=\"Проверен\">✓</span>':''}</h3>
           <div><span class=\"tag\">\${esc(b.niche)}</span><span class=\"tag\">\${esc(b.platform)}</span></div>
           <div class=\"meta\" style=\"margin-top:10px;\">Аудитория: \${b.audience.toLocaleString('ru-RU')}</div>
           <div class=\"meta\">Форматы: \${esc(b.formats||'—')}</div>
+          \${b.rating>0?\`<div class=\"rating\" style=\"margin-top:6px;\">★ \${b.rating.toFixed(1)} (\${b.reviews})</div>\`:''}
           <div class=\"price\" style=\"margin-top:12px;\">от \${b.price.toLocaleString('ru-RU')} ₽</div>
         </div>\`).join('');
       pagination.innerHTML = d.pages>1 ? Array.from({length:d.pages},(_,i)=>i+1).map(i=>\`<button class=\"btn btn-small \${i===d.page?'':'btn-outline'}\" onclick=\"load(\${i})\">\${i}</button>\`).join('') : '';
@@ -730,6 +847,9 @@ app.get('/pricing', (req, res) => {
       <p class="meta" style="margin-bottom:10px;">Комиссия 15% взимается <strong>только с состоявшейся сделки</strong>. Бренд и блогер договариваются напрямую, а комиссию бренд оплачивает нам после подтверждения сделки. Сейчас оплата не подключена — комиссия не взимается.</p>
       <p class="meta">С размещения в каталоге и с бесплатных заявок — 0 ₽.</p>
     </div>
+    <div class="card"><h2>Промокоды</h2>
+      <p class="meta">На старте действуют промокоды: <strong>START2026</strong> — скидка 10%, <strong>WELCOME</strong> — скидка 15%. Введите промокод при оплате (когда оплата будет подключена).</p>
+    </div>
   </main>`, getUser(req)));
 });
 
@@ -748,14 +868,16 @@ app.get('/blogger/:id', (req, res) => {
         <a href="/catalog" style="display:inline-block;margin-bottom:16px;font-weight:600;">← Назад в каталог</a>
         <div class="card">
           <div class="avatar" style="width:84px;height:84px;font-size:34px;margin-bottom:18px;">\${esc(b.name[0].toUpperCase())}</div>
-          <h1 style="margin-bottom:8px;">\${esc(b.name)}</h1>
+          <h1 style="margin-bottom:8px;">\${esc(b.name)} \${b.status==='approved'?'<span class=\"verified\">✓</span>':''}</h1>
           <div><span class="tag">\${esc(b.niche)}</span><span class="tag">\${esc(b.platform)}</span></div>
-          <p style="margin:18px 0;color:#334155;">\${esc(b.description||'Описание не указано.')}</p>
+          <p style="margin:18px 0;color:var(--muted);">\${esc(b.description||'Описание не указано.')}</p>
           <p class="meta">Аудитория: \${b.audience.toLocaleString('ru-RU')}</p>
           <p class="meta">Форматы: \${esc(b.formats||'—')}</p>
+          \${b.rating>0?\`<p class="rating" style="margin-top:8px;">★ \${b.rating.toFixed(1)} (\${b.reviews} отзывов)</p>\`:''}
           \${b.channel_url?\`<p style=\"margin-top:10px;\"><a href=\"\${esc(b.channel_url)}\" target=\"_blank\" rel=\"noopener\">🔗 Ссылка на канал</a></p>\`:''}
           <p class="price" style="font-size:28px;margin:20px 0;">от \${b.price.toLocaleString('ru-RU')} ₽</p>
           <button class="btn" onclick="openContact()">Связаться</button>
+          <button class="btn btn-outline" style="margin-left:8px;" onclick="reportProfile()">Пожаловаться</button>
         </div>\`;
       window.openContact=()=>{
         const brand=prompt('Ваш бренд / компания:'); if(!brand)return;
@@ -763,6 +885,11 @@ app.get('/blogger/:id', (req, res) => {
         const msg=prompt('Сообщение:'); if(!msg)return;
         fetch('/api/leads',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({blogger_id:b.id,budget:Number(budget)||0,message:msg})})
           .then(r=>r.json().then(d=>{if(r.ok){alert('Заявка отправлена!');location.href='/cabinet';}else alert(d.error||'Ошибка');}));
+      };
+      window.reportProfile=()=>{
+        const reason=prompt('Причина жалобы:'); if(!reason)return;
+        fetch('/api/reports',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target_type:'blogger',target_id:b.id,reason})})
+          .then(r=>r.json().then(d=>{if(r.ok)alert('Жалоба отправлена');else alert(d.error||'Ошибка');}));
       };
     })();
   </script>`, getUser(req)));
@@ -794,7 +921,7 @@ app.get('/brand/:id', (req, res) => {
   </script>`, getUser(req)));
 });
 
-// ---------- О сайте ----------
+// ---------- О сайте / FAQ / Контакты / Оферта / Политика ----------
 app.get('/about', (req, res) => {
   res.send(page(`О сайте — ${BRAND}`, `
   <main style="max-width:820px;">
@@ -804,8 +931,6 @@ app.get('/about', (req, res) => {
     <h2>Для блогеров</h2><div class="card"><p>1. Зарегистрируйтесь как блогер.</p><p>2. Заполните карточку.</p><p>3. После проверки карточка появится в каталоге.</p><p>4. Отвечайте брендам в чате.</p></div>
   </main>`, getUser(req)));
 });
-
-// ---------- FAQ ----------
 app.get('/faq', (req, res) => {
   const qa = [
     ['Сколько стоит размещение?', 'Бесплатно. Тарифы Топ (500 ₽/мес) и Выделенный (1000 ₽/мес) появятся в скором времени.'],
@@ -817,8 +942,6 @@ app.get('/faq', (req, res) => {
   ];
   res.send(page(`FAQ — ${BRAND}`, `<main style="max-width:820px;"><h1>Частые вопросы</h1>${qa.map(([q,a])=>`<div class="card"><h3 style="margin-bottom:6px;">${q}</h3><p class="meta">${a}</p></div>`).join('')}</main>`, getUser(req)));
 });
-
-// ---------- Контакты ----------
 app.get('/contacts', (req, res) => {
   res.send(page(`Контакты — ${BRAND}`, `
   <main style="max-width:720px;">
@@ -845,8 +968,6 @@ app.get('/contacts', (req, res) => {
     });
   </script>`, getUser(req)));
 });
-
-// ---------- Оферта ----------
 app.get('/terms', (req, res) => {
   res.send(page(`Оферта — ${BRAND}`, `
   <main style="max-width:820px;">
@@ -872,8 +993,6 @@ app.get('/terms', (req, res) => {
     </div>
   </main>`, getUser(req)));
 });
-
-// ---------- Политика ----------
 app.get('/privacy', (req, res) => {
   res.send(page(`Политика — ${BRAND}`, `
   <main style="max-width:820px;">
@@ -914,6 +1033,7 @@ app.get('/auth', (req, res) => {
             <option value="brand">Бренд (ищу блогеров)</option>
             <option value="blogger">Блогер (хочу рекламу)</option>
           </select>
+          <input id="ref" placeholder="Реферальный код (если есть)" style="margin-top:8px;" />
         </div>
         <input id="name" placeholder="Имя / название" required />
         <input id="email" type="email" placeholder="Email" required />
@@ -933,7 +1053,7 @@ app.get('/auth', (req, res) => {
     f.addEventListener('submit', async e=>{
       e.preventDefault();
       const body={email:email.value,password:pass.value,name:name.value};
-      if(mode==='register')body.role=role.value;
+      if(mode==='register'){body.role=role.value;body.ref=ref.value;}
       const r=await fetch(mode==='register'?'/api/register':'/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       const d=await r.json();
       if(!r.ok){err.textContent=d.error||'Ошибка';return;}
@@ -981,7 +1101,7 @@ app.get('/cabinet', (req, res) => {
         const b=d.blogger;
         const pls = ${JSON.stringify(PLATFORMS)};
         app.innerHTML=top+\`
-          <div class="card"><h2>\${esc(b.name)}</h2>
+          <div class="card"><h2>\${esc(b.name)} \${b.status==='approved'?'<span class="verified">✓</span>':''}</h2>
             <div><span class="tag">\${esc(b.niche)}</span><span class="tag">\${esc(b.platform)}</span>
               \${b.status==='approved'?'<span class="tag ok">Одобрен</span>':'<span class="tag pending">На проверке</span>'}
             </div>
@@ -1026,7 +1146,7 @@ app.get('/cabinet', (req, res) => {
     }
     function renderLead(l,role){
       const t=role==='brand'?l.blogger_name:l.brand_name;
-      return \`<div style="border:1.5px solid #e2e8f0;border-radius:16px;padding:18px;margin-bottom:14px;">
+      return \`<div style="border:1.5px solid var(--border);border-radius:16px;padding:18px;margin-bottom:14px;">
         <h3 style="font-family:'Manrope',sans-serif;">\${esc(t)} <span class="tag">\${esc(l.status)}</span></h3>
         <p class="meta" style="margin-top:6px;">Бюджет: \${(l.budget||0).toLocaleString('ru-RU')} ₽</p>
         <p class="meta">\${esc(l.message)}</p>
@@ -1041,8 +1161,9 @@ app.get('/cabinet', (req, res) => {
       const big = d.brand?.big_brand ? ' 🏆' : '';
       const profile = d.brand?.id ? \` • <a href="/brand/\${d.brand.id}" target="_blank">профиль</a>\` : '';
       box.innerHTML=\`<div class="meta" style="margin-bottom:6px;">Бренд: \${esc(d.brand?.name||'')}\${badge}\${big}\${profile}</div>\` +
-        (d.messages.map(m=>\`<div style="padding:8px 13px;border-radius:13px;font-size:13px;\${m.sender==='brand'?'background:linear-gradient(135deg,#2563eb,#f97316);color:#fff;align-self:flex-end;':'background:var(--soft);align-self:flex-start;'}">\${esc(m.text)}</div>\`).join('')||'<span class="meta">Сообщений нет</span>');
+        (d.messages.map(m=>\`<div style="padding:8px 13px;border-radius:13px;font-size:13px;\${m.sender==='brand'?'background:linear-gradient(135deg,#2563eb,#f97316);color:#fff;align-self:flex-end;':'background:var(--soft);align-self:flex-start;'}">\${esc(m.text)}\${m.read_at?' <span style="font-size:10px;opacity:.6;">✓✓</span>':''}</div>\`).join('')||'<span class="meta">Сообщений нет</span>');
       box.scrollTop=box.scrollHeight;
+      fetch('/api/leads/'+id+'/read',{method:'POST'}).catch(()=>{});
     }
     window.sendMsg=async(id)=>{const inp=document.getElementById('rep-'+id);const t=inp.value.trim();if(!t)return;const r=await fetch('/api/leads/'+id+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});if(r.ok){inp.value='';loadMsgs(id);}};
     window.logout=async()=>{await fetch('/api/logout',{method:'POST'});location.href='/';};
@@ -1068,6 +1189,7 @@ app.get('/admin', (req, res) => {
       const leads=await api('/api/admin/leads');
       const brands=await api('/api/admin/brands');
       const support=await api('/api/admin/support');
+      const reports=await api('/api/admin/reports');
       const logs=await api('/api/admin/logs');
       const app=document.getElementById('app');
       app.innerHTML=\`
@@ -1077,13 +1199,16 @@ app.get('/admin', (req, res) => {
           <div class="card" style="text-align:center;"><div class="price" style="color:#2563eb;font-size:28px;">\${s.totalLeads}</div><div class="meta">Заявок</div></div>
           <div class="card" style="text-align:center;"><div class="price" style="color:#2563eb;font-size:28px;">\${s.doneLeads}</div><div class="meta">Сделок</div></div>
           <div class="card" style="text-align:center;"><div class="price" style="color:#2563eb;font-size:28px;">\${s.supportNew}</div><div class="meta">Обращений</div></div>
+          <div class="card" style="text-align:center;"><div class="price" style="color:#2563eb;font-size:28px;">\${s.reportsNew}</div><div class="meta">Жалоб</div></div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px;">
-          \${['pending','leads','brands','support','logs'].map(t=>\`<button class="btn btn-small \${tab===t?'':'btn-outline'}" onclick="setTab('\${t}')">\${{pending:'Заявки блогеров',leads:'Заявки брендов',brands:'Бренды',support:'Поддержка',logs:'Логи'}[t]}</button>\`).join('')}
-          <button class="btn btn-small btn-outline" onclick="doBackup()">Сделать бэкап</button>
+          \${['pending','leads','brands','support','reports','logs'].map(t=>\`<button class="btn btn-small \${tab===t?'':'btn-outline'}" onclick="setTab('\${t}')">\${{pending:'Заявки блогеров',leads:'Заявки брендов',brands:'Бренды',support:'Поддержка',reports:'Жалобы',logs:'Логи'}[t]}</button>\`).join('')}
+          <button class="btn btn-small btn-outline" onclick="doBackup()">Бэкап</button>
+          <a class="btn btn-small btn-outline" href="/api/admin/export/leads.csv" target="_blank">CSV заявок</a>
+          <a class="btn btn-small btn-outline" href="/api/admin/export/bloggers.csv" target="_blank">CSV блогеров</a>
         </div>
         <div id="tabContent"></div>\`;
-      renderTab({pending, leads, brands, support, logs});
+      renderTab({pending, leads, brands, support, reports, logs});
     }
     window.setTab=(t)=>{tab=t;render();};
     window.doBackup=async()=>{await api('/api/admin/backup',{method:'POST'});alert('Бэкап запущен');};
@@ -1101,6 +1226,9 @@ app.get('/admin', (req, res) => {
       if(tab==='support'){
         box.innerHTML = data.support.length ? \`<div class="grid">\${data.support.map(s=>\`<div class="card"><h3 style="font-family:'Manrope',sans-serif;">\${esc(s.name||'Без имени')}</h3><p class="meta">\${esc(s.email)}</p><p class="meta">\${esc(s.message)}</p><p class="meta">\${esc(s.status)}</p>\${s.status==='new'?\`<button class="btn btn-small" onclick="closeSupport(\${s.id})">Закрыть</button>\`:''}</div>\`).join('')}</div>\` : '<div class="card">Обращений нет</div>';
       }
+      if(tab==='reports'){
+        box.innerHTML = data.reports.length ? \`<div class="grid">\${data.reports.map(r=>\`<div class="card"><h3 style="font-family:'Manrope',sans-serif;">Жалоба #\${r.id}</h3><p class="meta">На: \${esc(r.target_type)} #\${r.target_id}</p><p class="meta">Причина: \${esc(r.reason)}</p><p class="meta">\${esc(r.status)}</p>\${r.status==='new'?\`<button class="btn btn-small" onclick="closeReport(\${r.id})">Закрыть</button>\`:''}</div>\`).join('')}</div>\` : '<div class="card">Жалоб нет</div>';
+      }
       if(tab==='logs'){
         box.innerHTML = data.logs.length ? \`<div class="card"><table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="text-align:left;color:#64748b;"><th style="padding:8px;">Время</th><th style="padding:8px;">Кто</th><th style="padding:8px;">Действие</th><th style="padding:8px;">Детали</th></tr></thead><tbody>\${data.logs.map(l=>\`<tr style="border-top:1px solid #eee;"><td style="padding:8px;">\${new Date(l.created_at).toLocaleString('ru-RU')}</td><td style="padding:8px;">\${esc(l.actor_name||'—')}</td><td style="padding:8px;">\${esc(l.action)}</td><td style="padding:8px;">\${esc(l.details||'')}</td></tr>\`).join('')}</tbody></table></div>\` : '<div class="card">Логов нет</div>';
       }
@@ -1110,6 +1238,7 @@ app.get('/admin', (req, res) => {
     window.completeLead=async(id)=>{const a=prompt('Сумма сделки (₽):');if(!a)return;const r=await api('/api/admin/leads/'+id+'/complete',{method:'POST',body:JSON.stringify({deal_amount:Number(a)})});alert('Комиссия: '+r.commission+' ₽');render();};
     window.cancelLead=async(id)=>{await api('/api/admin/leads/'+id+'/cancel',{method:'POST'});render();};
     window.closeSupport=async(id)=>{await api('/api/admin/support/'+id+'/close',{method:'POST'});render();};
+    window.closeReport=async(id)=>{await api('/api/admin/reports/'+id+'/close',{method:'POST'});render();};
     window.setBrandVerify=async(id,v,b)=>{await api('/api/admin/brands/'+id+'/verify',{method:'POST',body:JSON.stringify({verified:v,big_brand:b})});render();};
     init();
   </script>`, getUser(req)));
