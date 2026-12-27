@@ -1,5 +1,6 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8, фикс меню)
+//  AdBlogger — всё в одном файле (v9)
+//  Исправления по ревью: тарифы, комиссия, контакты, юр. страницы
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -18,6 +19,8 @@ const COMMISSION_RATE = 0.15;
 const BRAND = 'AdBlogger';
 const FREE_LEADS_LIMIT = 3;
 const SITE_URL = process.env.SITE_URL || `http://localhost:${PORT}`;
+const SUPPORT_EMAIL = 'support@adblogger.ru';
+const SUPPORT_TG = '@adblogger_support';
 
 const dataDir = fs.existsSync('/data') ? '/data' : path.join(__dirname, 'data');
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir);
@@ -68,6 +71,7 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'new',
     deal_amount INTEGER,
     commission INTEGER,
+    commission_paid INTEGER DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS messages (
@@ -112,6 +116,7 @@ ensureColumn('users', 'verify_note', 'TEXT');
 ensureColumn('users', 'email_verified', 'INTEGER DEFAULT 0');
 ensureColumn('users', 'reset_token', 'TEXT');
 ensureColumn('users', 'reset_expires', 'TEXT');
+ensureColumn('leads', 'commission_paid', 'INTEGER DEFAULT 0');
 
 app.use(express.json());
 app.use(cookieParser());
@@ -323,7 +328,7 @@ app.post('/api/leads', auth, (req, res) => {
   if (!brand.big_brand) {
     const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0,0,0,0);
     const used = db.prepare('SELECT COUNT(*) c FROM leads WHERE brand_user_id=? AND created_at>=?').get(req.user.id, monthStart.toISOString()).c;
-    if (used >= FREE_LEADS_LIMIT) return res.status(403).json({ error: `Лимит бесплатных заявок (${FREE_LEADS_LIMIT} в месяц) исчерпан. Нужен Pro-тариф.` });
+    if (used >= FREE_LEADS_LIMIT) return res.status(403).json({ error: `Лимит бесплатных заявок (${FREE_LEADS_LIMIT} в месяц) исчерпан.` });
   }
   const info = db.prepare('INSERT INTO leads (blogger_id,brand_user_id,brand_name,budget,message) VALUES (?,?,?,?,?)').run(blogger_id, req.user.id, brand.name, Number(budget)||0, message);
   log(req.user.id, brand.name, 'create_lead', `id=${info.lastInsertRowid}, blogger=${blogger_id}`);
@@ -633,6 +638,7 @@ function page(title, body, user = null) {
 }
 function getUser(req) { try { return jwt.verify(req.cookies.auth, JWT_SECRET); } catch { return null; } }
 
+// ---------- Главная ----------
 app.get('/', (req, res) => {
   res.send(page(`${BRAND} — реклама у блогеров`, `
   <main>
@@ -647,11 +653,12 @@ app.get('/', (req, res) => {
     <div class="steps">
       <div class="step"><div class="ic">🎯</div><h3>Для брендов</h3><p>Выберите блогера, посмотрите аудиторию и цену, отправьте заявку.</p></div>
       <div class="step"><div class="ic">✨</div><h3>Для блогеров</h3><p>Заполните форму, укажите нишу, аудиторию и цену. После проверки карточка появится в каталоге.</p></div>
-      <div class="step"><div class="ic">💸</div><h3>Комиссия 15%</h3><p>Мы берём процент только с состоявшихся сделок. Оплата скоро — сейчас сайт бесплатный.</p></div>
+      <div class="step"><div class="ic">💸</div><h3>Комиссия 15%</h3><p>Мы берём процент только с состоявшихся сделок. Сейчас сайт бесплатный — оплата скоро.</p></div>
     </div>
   </main>`, getUser(req)));
 });
 
+// ---------- Каталог ----------
 app.get('/catalog', (req, res) => {
   res.send(page(`Каталог — ${BRAND}`, `
   <main>
@@ -680,7 +687,10 @@ app.get('/catalog', (req, res) => {
       p.set('page',page); p.set('limit',12);
       const r = await fetch('/api/bloggers?'+p);
       const d = await r.json();
-      if(!d.items.length){grid.innerHTML='<div class=\"card\" style=\"grid-column:1/-1;text-align:center;\">Ничего не найдено</div>';return;}
+      if(!d.items.length){
+        grid.innerHTML='<div class=\"card\" style=\"grid-column:1/-1;text-align:center;padding:40px;\"><h3 style=\"margin-bottom:10px;\">Пока нет блогеров</h3><p class=\"meta\">Каталог наполняется. Если вы блогер — <a href=\"/auth\">зарегистрируйтесь</a> и создайте карточку.</p></div>';
+        return;
+      }
       grid.innerHTML = d.items.map(b=>\`
         <div class=\"card card-hover \${b.tariff==='featured'?'badge-featured':b.tariff==='top'?'badge-top':''}\" onclick=\"location.href='/blogger/\${b.id}'\" style=\"cursor:pointer;\">
           <div class=\"avatar\">\${esc(b.name[0].toUpperCase())}</div>
@@ -700,21 +710,26 @@ app.get('/catalog', (req, res) => {
   </script>`, getUser(req)));
 });
 
+// ---------- Тарифы ----------
 app.get('/pricing', (req, res) => {
   res.send(page(`Тарифы — ${BRAND}`, `
   <main>
     <h1>Тарифы</h1>
-    <p class="meta" style="margin-bottom:22px;">Сейчас сайт бесплатный. Платные тарифы и комиссия появятся в скором времени.</p>
+    <p class="meta" style="margin-bottom:22px;">Сейчас сайт работает <strong>бесплатно</strong>. Платные тарифы и комиссия появятся позже — мы честно пишем, что уже работает, а что скоро.</p>
     <div class="pricing">
-      <div class="price-card"><h3>Блогерам — Бесплатно</h3><div class="amount">0 ₽</div><ul><li>Карточка в каталоге</li><li>Базовые фильтры</li><li>Заявки от брендов</li></ul></div>
-      <div class="price-card"><h3>Блогерам — Топ</h3><div class="amount">500 ₽/мес</div><ul><li>Карточка выше остальных</li><li>Оранжевая рамка</li><li>Бейдж «Топ»</li></ul></div>
-      <div class="price-card"><h3>Блогерам — Выделенный</h3><div class="amount">1000 ₽/мес</div><ul><li>Первая позиция в каталоге</li><li>Синяя рамка</li><li>Бейдж «Выделенный»</li></ul></div>
-      <div class="price-card"><h3>Брендам — Pro</h3><div class="amount">2000 ₽/мес</div><ul><li>Безлимит заявок</li><li>Прямые контакты</li><li>Приоритетная поддержка</li></ul></div>
+      <div class="price-card"><h3>Блогерам — Бесплатно</h3><div class="amount">0 ₽</div><ul><li>Карточка в каталоге</li><li>Базовые фильтры</li><li>Заявки от брендов</li><li>✅ Работает сейчас</li></ul></div>
+      <div class="price-card"><h3>Блогерам — Топ</h3><div class="amount">500 ₽/мес</div><ul><li>Карточка выше остальных</li><li>Оранжевая рамка</li><li>Бейдж «Топ»</li><li>⏳ Скоро</li></ul></div>
+      <div class="price-card"><h3>Блогерам — Выделенный</h3><div class="amount">1000 ₽/мес</div><ul><li>Первая позиция в каталоге</li><li>Синяя рамка</li><li>Бейдж «Выделенный»</li><li>⏳ Скоро</li></ul></div>
+      <div class="price-card"><h3>Брендам — Pro</h3><div class="amount">2000 ₽/мес</div><ul><li>Безлимит заявок</li><li>Прямые контакты</li><li>Приоритетная поддержка</li><li>⏳ Скоро</li></ul></div>
     </div>
-    <div class="card"><h2>Комиссия</h2><p class="meta">Комиссия 15% взимается только с состоявшихся сделок. Сейчас оплата не подключена — сайт работает бесплатно.</p></div>
+    <div class="card"><h2>Как мы зарабатываем</h2>
+      <p class="meta" style="margin-bottom:10px;">Комиссия 15% взимается <strong>только с состоявшейся сделки</strong>. Бренд и блогер договариваются напрямую, а комиссию бренд оплачивает нам после подтверждения сделки. Сейчас оплата не подключена — комиссия не взимается.</p>
+      <p class="meta">С размещения в каталоге и с бесплатных заявок — 0 ₽.</p>
+    </div>
   </main>`, getUser(req)));
 });
 
+// ---------- Страница блогера ----------
 app.get('/blogger/:id', (req, res) => {
   res.send(page(`Блогер — ${BRAND}`, `
   <main id="app">Загрузка...</main>
@@ -749,6 +764,7 @@ app.get('/blogger/:id', (req, res) => {
   </script>`, getUser(req)));
 });
 
+// ---------- Страница бренда ----------
 app.get('/brand/:id', (req, res) => {
   res.send(page(`Бренд — ${BRAND}`, `
   <main id="app" style="max-width:720px;">Загрузка...</main>
@@ -774,6 +790,7 @@ app.get('/brand/:id', (req, res) => {
   </script>`, getUser(req)));
 });
 
+// ---------- О сайте ----------
 app.get('/about', (req, res) => {
   res.send(page(`О сайте — ${BRAND}`, `
   <main style="max-width:820px;">
@@ -784,6 +801,7 @@ app.get('/about', (req, res) => {
   </main>`, getUser(req)));
 });
 
+// ---------- FAQ ----------
 app.get('/faq', (req, res) => {
   const qa = [
     ['Сколько стоит размещение?', 'Бесплатно. Тарифы Топ (500 ₽/мес) и Выделенный (1000 ₽/мес) появятся в скором времени.'],
@@ -791,11 +809,12 @@ app.get('/faq', (req, res) => {
     ['Как я получу деньги от бренда?', 'Напрямую. Сайт не участвует в расчётах.'],
     ['Сколько заявок можно отправить бесплатно?', '3 заявки в месяц. Pro-тариф (2000 ₽/мес) — безлимит, скоро.'],
     ['Вы берёте комиссию?', '15% с состоявшихся сделок. Оплата комиссии пока не подключена.'],
-    ['Как с вами связаться?', 'Через форму на странице «Контакты».']
+    ['Как с вами связаться?', 'Через форму на странице «Контакты» или по почте support@adblogger.ru.']
   ];
   res.send(page(`FAQ — ${BRAND}`, `<main style="max-width:820px;"><h1>Частые вопросы</h1>${qa.map(([q,a])=>`<div class="card"><h3 style="margin-bottom:6px;">${q}</h3><p class="meta">${a}</p></div>`).join('')}</main>`, getUser(req)));
 });
 
+// ---------- Контакты ----------
 app.get('/contacts', (req, res) => {
   res.send(page(`Контакты — ${BRAND}`, `
   <main style="max-width:720px;">
@@ -809,7 +828,11 @@ app.get('/contacts', (req, res) => {
         <div id="ok" style="color:#16a34a;" hidden>✅ Отправлено</div>
       </form>
     </div>
-    <div class="card"><p>Email: support@adblogger.example</p><p>Telegram: @adblogger_support</p></div>
+    <div class="card">
+      <p>Email: <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a></p>
+      <p>Telegram: <a href="https://t.me/adblogger_support" target="_blank">${SUPPORT_TG}</a></p>
+      <p class="meta" style="margin-top:8px;">Время ответа: обычно 1–2 рабочих дня.</p>
+    </div>
   </main>
   <script>
     document.getElementById('sf').addEventListener('submit', async e => {
@@ -820,14 +843,59 @@ app.get('/contacts', (req, res) => {
   </script>`, getUser(req)));
 });
 
+// ---------- Оферта ----------
 app.get('/terms', (req, res) => {
-  res.send(page(`Оферта — ${BRAND}`, `<main style="max-width:820px;"><h1>Публичная оферта</h1><div class="card"><p>${BRAND} — площадка, не являющаяся стороной сделки. Комиссия 15% с состоявшихся сделок. Тарифы: Топ 500 ₽/мес, Выделенный 1000 ₽/мес, Брендам Pro 2000 ₽/мес. Оплата скоро.</p></div></main>`, getUser(req)));
+  res.send(page(`Оферта — ${BRAND}`, `
+  <main style="max-width:820px;">
+    <h1>Публичная оферта</h1>
+    <p class="meta" style="margin-bottom:18px;">Редакция от 1 января 2026 г.</p>
+    <div class="card">
+      <h2>1. Предмет договора</h2>
+      <p>${BRAND} (далее — «Площадка») предоставляет услуги по размещению информации о блогерах и брендах, а также по содействию в установлении контакта между ними. Площадка не является стороной сделки между брендом и блогером.</p>
+      <h2>2. Комиссия</h2>
+      <p>Площадка взимает комиссию 15% с суммы состоявшейся сделки. Комиссия оплачивается брендом после подтверждения сделки. При отмене сделки комиссия не взимается.</p>
+      <h2>3. Тарифы</h2>
+      <p>Блогеры могут размещать карточки бесплатно или оформить платный тариф: «Топ» — 500 ₽/мес, «Выделенный» — 1000 ₽/мес. Бренды могут оформить Pro-подписку — 2000 ₽/мес. Сейчас платные тарифы не подключены — сайт работает бесплатно.</p>
+      <h2>4. Права и обязанности</h2>
+      <p>Пользователь обязуется предоставлять достоверную информацию. Площадка вправе модерировать контент и отклонять заявки без объяснения причин. Площадка не несёт ответственности за качество услуг блогера или оплату со стороны бренда.</p>
+      <h2>5. Возврат средств</h2>
+      <p>Оплата подписок и тарифов возврату не подлежит, если услуга была активирована. При технической ошибке — возврат по заявлению в поддержку.</p>
+      <h2>6. Персональные данные</h2>
+      <p>Площадка обрабатывает персональные данные в соответствии с Политикой конфиденциальности.</p>
+      <h2>7. Изменения условий</h2>
+      <p>Площадка вправе изменять условия оферты. Новая редакция вступает в силу с момента публикации.</p>
+      <h2>8. Контакты</h2>
+      <p>По вопросам оферты: ${SUPPORT_EMAIL}</p>
+    </div>
+  </main>`, getUser(req)));
 });
 
+// ---------- Политика ----------
 app.get('/privacy', (req, res) => {
-  res.send(page(`Политика — ${BRAND}`, `<main style="max-width:820px;"><h1>Политика конфиденциальности</h1><div class="card"><p>Собираем: email, имя, пароль (в хэше), ссылку на канал, сообщения в чате, cookie сессии. Используем для работы аккаунта, связи бренда и блогера, уведомлений. Права: запросить копию, удалить аккаунт.</p></div></main>`, getUser(req)));
+  res.send(page(`Политика — ${BRAND}`, `
+  <main style="max-width:820px;">
+    <h1>Политика конфиденциальности</h1>
+    <p class="meta" style="margin-bottom:18px;">Редакция от 1 января 2026 г.</p>
+    <div class="card">
+      <h2>1. Какие данные мы собираем</h2>
+      <p>Email, имя или название бренда, пароль (в зашифрованном виде), ссылка на канал блогера, сайт бренда, сообщения в чате, технические данные (IP, cookie сессии).</p>
+      <h2>2. Зачем мы собираем данные</h2>
+      <p>Для работы аккаунта, авторизации, связи бренда и блогера через чат, отправки уведомлений, верификации брендов.</p>
+      <h2>3. Кто видит данные</h2>
+      <p>Email и имя не видны другим пользователям. Ссылка на канал и описание блогера публичны. Сообщения в чате видны только участникам заявки и модератору. Сайт бренда виден модератору и в публичной карточке.</p>
+      <h2>4. Cookie</h2>
+      <p>Мы используем cookie только для сессии авторизации. Рекламных и трекинговых cookie нет.</p>
+      <h2>5. Хранение данных</h2>
+      <p>Данные хранятся на сервере в базе SQLite. Доступ к базе имеет только администратор.</p>
+      <h2>6. Ваши права</h2>
+      <p>Вы можете запросить копию своих данных, удалить аккаунт, исправить неточные данные. Для этого напишите в поддержку.</p>
+      <h2>7. Контакты</h2>
+      <p>По вопросам персональных данных: ${SUPPORT_EMAIL}</p>
+    </div>
+  </main>`, getUser(req)));
 });
 
+// ---------- Вход / регистрация ----------
 app.get('/auth', (req, res) => {
   res.send(page(`Вход — ${BRAND}`, `
   <main style="max-width:440px;">
@@ -879,6 +947,7 @@ app.get('/auth', (req, res) => {
   </script>`, getUser(req)));
 });
 
+// ---------- Кабинет ----------
 app.get('/cabinet', (req, res) => {
   res.send(page(`Кабинет — ${BRAND}`, `
   <main><div id="app">Загрузка...</div></main>
@@ -979,6 +1048,7 @@ app.get('/cabinet', (req, res) => {
   </script>`, getUser(req)));
 });
 
+// ---------- Админка ----------
 app.get('/admin', (req, res) => {
   res.send(page(`Админка — ${BRAND}`, `
   <main><div id="app">Загрузка...</div></main>
