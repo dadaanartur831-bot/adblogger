@@ -1,5 +1,5 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8, мобильная версия)
+//  AdBlogger — всё в одном файле (v8, фикс меню)
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -439,7 +439,7 @@ app.post('/api/admin/backup', admin, (req, res) => { backupDb(); res.json({ ok: 
 app.post('/api/pay', auth, (req, res) => res.json({ error: 'Оплата скоро. Сейчас сайт бесплатный.' }));
 
 // ============================================================
-//  СТИЛИ (с мобильной адаптацией)
+//  СТИЛИ
 // ============================================================
 const STYLE = `
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -552,7 +552,7 @@ const LOGO = `
 const HEADER = (user) => `
 <header style="background:linear-gradient(135deg,#0f1b2d 0%,#1e293b 55%,#1e3a8a 100%);color:#fff;padding:14px 26px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;position:sticky;top:0;z-index:100;box-shadow:0 4px 30px rgba(15,27,45,.25);">
   ${LOGO}
-  <button class="burger" onclick="document.getElementById('mainNav').classList.toggle('open')">☰</button>
+  <button class="burger" onclick="toggleMenu()">☰</button>
   <nav id="mainNav" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
     <a href="/" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Главная</a>
     <a href="/catalog" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Каталог</a>
@@ -579,7 +579,26 @@ const HEADER = (user) => `
     #mainNav.open{display:flex}
     #mainNav a{width:100%;text-align:center;padding:12px 14px !important;font-size:14px !important}
   }
-</style>`;
+</style>
+<script>
+function toggleMenu(){
+  const nav = document.getElementById('mainNav');
+  nav.classList.toggle('open');
+}
+document.addEventListener('click', function(e){
+  const nav = document.getElementById('mainNav');
+  const burger = document.querySelector('.burger');
+  if (nav && nav.classList.contains('open') && !nav.contains(e.target) && !burger.contains(e.target)) {
+    nav.classList.remove('open');
+  }
+});
+document.querySelectorAll('#mainNav a').forEach(function(a){
+  a.addEventListener('click', function(){
+    const nav = document.getElementById('mainNav');
+    if (nav) nav.classList.remove('open');
+  });
+});
+</script>`;
 
 const FOOTER = `
 <footer>
