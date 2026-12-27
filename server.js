@@ -1,5 +1,9 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8, платформы + контакты)
+//  AdBlogger — всё в одном файле (v8.2)
+//  + фикс меню (открывается и закрывается)
+//  + платформы (YouTube, TikTok, Telegram, Twitch и т.д.)
+//  + ссылка на канал
+//  + контакты: только dadaan981@gmail.com
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -19,6 +23,7 @@ const BRAND = 'AdBlogger';
 const FREE_LEADS_LIMIT = 3;
 const SITE_URL = process.env.SITE_URL || `http://localhost:${PORT}`;
 const SUPPORT_EMAIL = 'dadaan981@gmail.com';
+const PLATFORMS = ['YouTube', 'TikTok', 'Instagram', 'Telegram', 'Twitch', 'VK', 'Дзен'];
 
 const dataDir = fs.existsSync('/data') ? '/data' : path.join(__dirname, 'data');
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir);
@@ -118,8 +123,6 @@ ensureColumn('leads', 'commission_paid', 'INTEGER DEFAULT 0');
 
 app.use(express.json());
 app.use(cookieParser());
-
-const PLATFORMS = ['YouTube', 'TikTok', 'Instagram', 'Telegram', 'Twitch', 'VK', 'Дзен'];
 
 let mailer = null;
 if (process.env.SMTP_HOST && process.env.SMTP_USER) {
