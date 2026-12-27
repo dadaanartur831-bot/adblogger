@@ -1,6 +1,5 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v9)
-//  Исправления по ревью: тарифы, комиссия, контакты, юр. страницы
+//  AdBlogger — всё в одном файле (v8, платформы + контакты)
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -19,8 +18,7 @@ const COMMISSION_RATE = 0.15;
 const BRAND = 'AdBlogger';
 const FREE_LEADS_LIMIT = 3;
 const SITE_URL = process.env.SITE_URL || `http://localhost:${PORT}`;
-const SUPPORT_EMAIL = 'support@adblogger.ru';
-const SUPPORT_TG = '@adblogger_support';
+const SUPPORT_EMAIL = 'dadaan981@gmail.com';
 
 const dataDir = fs.existsSync('/data') ? '/data' : path.join(__dirname, 'data');
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir);
@@ -120,6 +118,8 @@ ensureColumn('leads', 'commission_paid', 'INTEGER DEFAULT 0');
 
 app.use(express.json());
 app.use(cookieParser());
+
+const PLATFORMS = ['YouTube', 'TikTok', 'Instagram', 'Telegram', 'Twitch', 'VK', 'Дзен'];
 
 let mailer = null;
 if (process.env.SMTP_HOST && process.env.SMTP_USER) {
@@ -652,7 +652,7 @@ app.get('/', (req, res) => {
     </div>
     <div class="steps">
       <div class="step"><div class="ic">🎯</div><h3>Для брендов</h3><p>Выберите блогера, посмотрите аудиторию и цену, отправьте заявку.</p></div>
-      <div class="step"><div class="ic">✨</div><h3>Для блогеров</h3><p>Заполните форму, укажите нишу, аудиторию и цену. После проверки карточка появится в каталоге.</p></div>
+      <div class="step"><div class="ic">✨</div><h3>Для блогеров</h3><p>Заполните форму, укажите нишу, платформу и цену. После проверки карточка появится в каталоге.</p></div>
       <div class="step"><div class="ic">💸</div><h3>Комиссия 15%</h3><p>Мы берём процент только с состоявшихся сделок. Сейчас сайт бесплатный — оплата скоро.</p></div>
     </div>
   </main>`, getUser(req)));
@@ -705,7 +705,8 @@ app.get('/catalog', (req, res) => {
     [search,niche,platform,minPrice,maxPrice,sort].forEach(el=>el.addEventListener('input',()=>load(1)));
     (async()=>{const r=await fetch('/api/bloggers?limit=1000');const d=await r.json();
       niche.innerHTML='<option value=\"\">Все ниши</option>'+[...new Set(d.items.map(b=>b.niche))].map(n=>\`<option>\${esc(n)}</option>\`).join('');
-      platform.innerHTML='<option value=\"\">Все платформы</option>'+[...new Set(d.items.map(b=>b.platform))].map(p=>\`<option>\${esc(p)}</option>\`).join('');
+      const pls = ${JSON.stringify(PLATFORMS)};
+      platform.innerHTML='<option value=\"\">Все платформы</option>'+pls.map(p=>\`<option>\${p}</option>\`).join('');
       load(1);})();
   </script>`, getUser(req)));
 });
@@ -809,7 +810,7 @@ app.get('/faq', (req, res) => {
     ['Как я получу деньги от бренда?', 'Напрямую. Сайт не участвует в расчётах.'],
     ['Сколько заявок можно отправить бесплатно?', '3 заявки в месяц. Pro-тариф (2000 ₽/мес) — безлимит, скоро.'],
     ['Вы берёте комиссию?', '15% с состоявшихся сделок. Оплата комиссии пока не подключена.'],
-    ['Как с вами связаться?', 'Через форму на странице «Контакты» или по почте support@adblogger.ru.']
+    ['Как с вами связаться?', `Через форму на странице «Контакты» или по почте ${SUPPORT_EMAIL}.`]
   ];
   res.send(page(`FAQ — ${BRAND}`, `<main style="max-width:820px;"><h1>Частые вопросы</h1>${qa.map(([q,a])=>`<div class="card"><h3 style="margin-bottom:6px;">${q}</h3><p class="meta">${a}</p></div>`).join('')}</main>`, getUser(req)));
 });
@@ -830,7 +831,6 @@ app.get('/contacts', (req, res) => {
     </div>
     <div class="card">
       <p>Email: <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a></p>
-      <p>Telegram: <a href="https://t.me/adblogger_support" target="_blank">${SUPPORT_TG}</a></p>
       <p class="meta" style="margin-top:8px;">Время ответа: обычно 1–2 рабочих дня.</p>
     </div>
   </main>
@@ -966,7 +966,8 @@ app.get('/cabinet', (req, res) => {
         </div></div>\`;
       if(me.role==='blogger'){
         if(!d.blogger){
-          app.innerHTML=top+'<div class="card"><h2>Создать карточку блогера</h2><form id="cf" style="display:grid;gap:12px;"><input id="bn" placeholder="Имя" required /><input id="bni" placeholder="Ниша" required /><input id="bp" placeholder="Платформа" required /><input id="ba" type="number" placeholder="Аудитория" required /><input id="bpr" type="number" placeholder="Цена от" required /><input id="bf" placeholder="Форматы" /><input id="bc" placeholder="Ссылка на канал" /><textarea id="bd" rows="3" placeholder="О себе"></textarea><button class="btn" type="submit">Создать</button></form></div>';
+          const pls = ${JSON.stringify(PLATFORMS)};
+          app.innerHTML=top+'<div class="card"><h2>Создать карточку блогера</h2><form id="cf" style="display:grid;gap:12px;"><input id="bn" placeholder="Имя" required /><input id="bni" placeholder="Ниша" required /><select id="bp" required><option value="">Выберите платформу</option>'+pls.map(p=>\`<option>\${p}</option>\`).join('')+'</select><input id="ba" type="number" placeholder="Аудитория" required /><input id="bpr" type="number" placeholder="Цена от" required /><input id="bf" placeholder="Форматы" /><input id="bc" placeholder="Ссылка на канал" /><textarea id="bd" rows="3" placeholder="О себе"></textarea><button class="btn" type="submit">Создать</button></form></div>';
           document.getElementById('cf').addEventListener('submit', async e=>{
             e.preventDefault();
             const r=await fetch('/api/bloggers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:bn.value,niche:bni.value,platform:bp.value,audience:Number(ba.value),price:Number(bpr.value),formats:bf.value,description:bd.value,channel_url:bc.value})});
@@ -975,6 +976,7 @@ app.get('/cabinet', (req, res) => {
           return;
         }
         const b=d.blogger;
+        const pls = ${JSON.stringify(PLATFORMS)};
         app.innerHTML=top+\`
           <div class="card"><h2>\${esc(b.name)}</h2>
             <div><span class="tag">\${esc(b.niche)}</span><span class="tag">\${esc(b.platform)}</span>
@@ -991,7 +993,7 @@ app.get('/cabinet', (req, res) => {
               <form id="ef" style="display:grid;gap:10px;">
                 <input id="eName" placeholder="Имя" value="\${esc(b.name)}" required />
                 <input id="eNiche" placeholder="Ниша" value="\${esc(b.niche)}" required />
-                <input id="ePlatform" placeholder="Платформа" value="\${esc(b.platform)}" required />
+                <select id="ePlatform" required>\${pls.map(p=>\`<option \${p===b.platform?'selected':''}>\${p}</option>\`).join('')}</select>
                 <input id="eAudience" type="number" placeholder="Аудитория" value="\${b.audience}" required />
                 <input id="ePrice" type="number" placeholder="Цена от" value="\${b.price}" required />
                 <input id="eFormats" placeholder="Форматы" value="\${esc(b.formats||'')}" />
