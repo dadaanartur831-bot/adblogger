@@ -1,7 +1,7 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8.5)
-//  Улучшения: тёмная тема, анимации, рейтинги, жалобы,
-//  рефералы, промокоды, статусы прочтения, CSV-экспорт, SEO
+//  AdBlogger — всё в одном файле (v8.5, финальная)
+//  + подтверждение email, отзывы, жалобы, рефералы,
+//    промокоды, статистика, тёмная тема, SEO-страницы, 404
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -41,6 +41,7 @@ db.exec(`
     big_brand INTEGER DEFAULT 0,
     verify_note TEXT,
     email_verified INTEGER DEFAULT 0,
+    email_token TEXT,
     reset_token TEXT,
     reset_expires TEXT,
     last_read_message_id INTEGER DEFAULT 0,
@@ -140,6 +141,7 @@ ensureColumn('users', 'verified', 'INTEGER DEFAULT 0');
 ensureColumn('users', 'big_brand', 'INTEGER DEFAULT 0');
 ensureColumn('users', 'verify_note', 'TEXT');
 ensureColumn('users', 'email_verified', 'INTEGER DEFAULT 0');
+ensureColumn('users', 'email_token', 'TEXT');
 ensureColumn('users', 'reset_token', 'TEXT');
 ensureColumn('users', 'reset_expires', 'TEXT');
 ensureColumn('users', 'referral_code', 'TEXT');
@@ -235,16 +237,29 @@ app.post('/api/register', async (req, res) => {
   if (db.prepare('SELECT id FROM users WHERE email=?').get(email)) return res.status(400).json({ error: 'Email занят' });
   const hash = await bcrypt.hash(password, 10);
   const myCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const emailToken = crypto.randomUUID();
   let referredBy = null;
   if (ref) {
     const r = db.prepare('SELECT id FROM users WHERE referral_code=?').get(ref.toUpperCase());
     if (r) referredBy = r.id;
   }
-  const info = db.prepare('INSERT INTO users (role,email,password_hash,name,email_verified,referral_code,referred_by) VALUES (?,?,?,?,1,?,?)').run(role, email, hash, name, myCode, referredBy);
+  const info = db.prepare('INSERT INTO users (role,email,password_hash,name,email_token,referral_code,referred_by) VALUES (?,?,?,?,?,?,?)').run(role, email, hash, name, emailToken, myCode, referredBy);
   const u = { id: info.lastInsertRowid, role, email, name };
   setCookie(res, signToken(u));
   log(u.id, name, 'register', `role=${role}, ref=${ref||''}`);
-  res.json({ ok: true, user: u, referral_code: myCode });
+  const verifyLink = `${SITE_URL}/verify-email?token=${emailToken}`;
+  const sent = await sendMail(email, 'Подтвердите email — AdBlogger', `Здравствуйте! Подтвердите email: ${verifyLink}`);
+  console.log('Ссылка подтверждения email:', verifyLink);
+  res.json({ ok: true, user: u, referral_code: myCode, email_verify_note: sent ? 'Письмо отправлено' : 'Почта не настроена — ссылка в консоли' });
+});
+
+app.get('/verify-email', (req, res) => {
+  const token = req.query.token;
+  if (!token) return res.status(400).send('Нет токена');
+  const u = db.prepare('SELECT * FROM users WHERE email_token=?').get(token);
+  if (!u) return res.status(400).send('Ссылка недействительна');
+  db.prepare('UPDATE users SET email_verified=1, email_token=NULL WHERE id=?').run(u.id);
+  res.send('<h1>Email подтверждён</h1><p><a href="/cabinet">В кабинет</a></p>');
 });
 
 app.post('/api/login', async (req, res) => {
@@ -257,7 +272,7 @@ app.post('/api/login', async (req, res) => {
 });
 
 app.post('/api/logout', (req, res) => { res.clearCookie('auth'); res.json({ ok: true }); });
-app.get('/api/me', auth, (req, res) => { res.json({ user: db.prepare('SELECT id,role,email,name,referral_code,theme FROM users WHERE id=?').get(req.user.id) }); });
+app.get('/api/me', auth, (req, res) => { res.json({ user: db.prepare('SELECT id,role,email,name,referral_code,theme,email_verified FROM users WHERE id=?').get(req.user.id) }); });
 
 app.post('/api/theme', auth, (req, res) => {
   const { theme } = req.body;
@@ -396,6 +411,7 @@ app.get('/api/leads/:id/messages', auth, canAccessLead, (req, res) => {
   res.json({ lead: req.lead, messages: msgs, sender: req.sender, brand });
 });
 app.post('/api/leads/:id/messages', auth, canAccessLead, (req, res) => {
+  if (!rateLimit(clientIp(req), 'chat', 30)) return res.status(429).json({ error: 'Слишком много сообщений' });
   const { text } = req.body;
   if (!text || !text.trim()) return res.status(400).json({ error: 'Пусто' });
   db.prepare('INSERT INTO messages (lead_id,sender,text) VALUES (?,?,?)').run(req.lead.id, req.sender, text.trim());
@@ -409,10 +425,19 @@ app.post('/api/leads/:id/read', auth, canAccessLead, (req, res) => {
 app.get('/api/cabinet', auth, (req, res) => {
   if (req.user.role === 'blogger') {
     const b = db.prepare('SELECT * FROM bloggers WHERE user_id=?').get(req.user.id);
-    if (!b) return res.json({ blogger: null, leads: [], referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code });
-    res.json({ blogger: b, leads: db.prepare('SELECT l.*, b.name AS blogger_name FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.blogger_id=? ORDER BY l.id DESC').all(b.id), referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code });
+    const stats = b ? {
+      leads: db.prepare('SELECT COUNT(*) c FROM leads WHERE blogger_id=?').get(b.id).c,
+      messages: db.prepare('SELECT COUNT(*) c FROM messages m JOIN leads l ON l.id=m.lead_id WHERE l.blogger_id=?').get(b.id).c,
+      reviews: db.prepare('SELECT COUNT(*) c FROM reviews WHERE blogger_id=?').get(b.id).c
+    } : null;
+    if (!b) return res.json({ blogger: null, leads: [], referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code, stats });
+    res.json({ blogger: b, leads: db.prepare('SELECT l.*, b.name AS blogger_name FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.blogger_id=? ORDER BY l.id DESC').all(b.id), referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code, stats });
   }
-  res.json({ leads: db.prepare('SELECT l.*, b.name AS blogger_name FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.brand_user_id=? ORDER BY l.id DESC').all(req.user.id), referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code });
+  const stats = {
+    leads: db.prepare('SELECT COUNT(*) c FROM leads WHERE brand_user_id=?').get(req.user.id).c,
+    messages: db.prepare('SELECT COUNT(*) c FROM messages m JOIN leads l ON l.id=m.lead_id WHERE l.brand_user_id=?').get(req.user.id).c
+  };
+  res.json({ leads: db.prepare('SELECT l.*, b.name AS blogger_name FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.brand_user_id=? ORDER BY l.id DESC').all(req.user.id), referral_code: db.prepare('SELECT referral_code FROM users WHERE id=?').get(req.user.id).referral_code, stats });
 });
 
 app.post('/api/support', (req, res) => {
@@ -536,10 +561,24 @@ app.get('/api/admin/export/bloggers.csv', admin, (req, res) => {
   res.setHeader('Content-Disposition', 'attachment; filename="bloggers.csv"');
   res.send('\uFEFF' + csv);
 });
+app.get('/api/export/my-leads.csv', auth, (req, res) => {
+  let rows;
+  if (req.user.role === 'blogger') {
+    const b = db.prepare('SELECT id FROM bloggers WHERE user_id=?').get(req.user.id);
+    rows = b ? db.prepare('SELECT l.id, l.brand_name, l.budget, l.status, l.created_at FROM leads l WHERE l.blogger_id=? ORDER BY l.id DESC').all(b.id) : [];
+  } else {
+    rows = db.prepare('SELECT l.id, b.name AS brand_name, l.budget, l.status, l.created_at FROM leads l JOIN bloggers b ON b.id=l.blogger_id WHERE l.brand_user_id=? ORDER BY l.id DESC').all(req.user.id);
+  }
+  const header = 'ID,Бренд/Блогер,Бюджет,Статус,Дата\n';
+  const csv = header + rows.map(r => `${r.id},"${(r.brand_name||'').replace(/"/g,'""')}",${r.budget||0},${r.status},${r.created_at}`).join('\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="my-leads.csv"');
+  res.send('\uFEFF' + csv);
+});
 app.post('/api/pay', auth, (req, res) => res.json({ error: 'Оплата скоро. Сейчас сайт бесплатный.' }));
 
 // ============================================================
-//  СТИЛИ (тёмная тема + анимации + мобильный фикс)
+//  СТИЛИ
 // ============================================================
 const STYLE = `
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='6' fill='%232563eb'/><path d='M12 4l2.4 5.6L20 10.2l-4.3 3.8 1.3 6.1L12 16.9 7 20.1l1.3-6.1L4 10.2l5.6-.6z' fill='white'/></svg>">
@@ -669,6 +708,7 @@ const HEADER = (user) => `
     <a href="/" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Главная</a>
     <a href="/catalog" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Каталог</a>
     <a href="/pricing" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Тарифы</a>
+    <a href="/how-it-works" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Как это работает</a>
     <a href="/about" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">О сайте</a>
     <a href="/faq" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">FAQ</a>
     <a href="/contacts" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Контакты</a>
@@ -723,7 +763,7 @@ const FOOTER = `
 <footer>
   <div style="font-weight:800;font-size:15px;color:#fff;margin-bottom:6px;font-family:'Manrope',sans-serif;">AdBlogger — реклама у блогеров</div>
   <div style="margin-top:10px;">
-    <a href="/about">О сайте</a><a href="/faq">FAQ</a><a href="/contacts">Контакты</a><a href="/terms">Оферта</a><a href="/privacy">Политика</a>
+    <a href="/about">О сайте</a><a href="/faq">FAQ</a><a href="/how-it-works">Как это работает</a><a href="/contacts">Контакты</a><a href="/terms">Оферта</a><a href="/privacy">Политика</a>
   </div>
   <div style="margin-top:14px;opacity:.7;">© ${new Date().getFullYear()} AdBlogger</div>
 </footer>`;
@@ -757,6 +797,16 @@ ${STYLE}</head><body>${HEADER(user)}${body}${FOOTER}${NOTIF_JS}</body></html>`;
 }
 function getUser(req) { try { return jwt.verify(req.cookies.auth, JWT_SECRET); } catch { return null; } }
 
+// ---------- SEO ----------
+app.get('/robots.txt', (req, res) => {
+  res.type('text/plain').send('User-agent: *\nAllow: /\nSitemap: ' + SITE_URL + '/sitemap.xml');
+});
+app.get('/sitemap.xml', (req, res) => {
+  const pages = ['', '/catalog', '/pricing', '/about', '/faq', '/contacts', '/how-it-works', '/terms', '/privacy'];
+  const urls = pages.map(p => `<url><loc>${SITE_URL}${p}</loc></url>`).join('');
+  res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>`);
+});
+
 // ---------- Главная ----------
 app.get('/', (req, res) => {
   res.send(page(`${BRAND} — реклама у блогеров`, `
@@ -775,6 +825,26 @@ app.get('/', (req, res) => {
       <div class="step"><div class="ic">💸</div><h3>Комиссия 15%</h3><p>Мы берём процент только с состоявшихся сделок. Сейчас сайт бесплатный — оплата скоро.</p></div>
     </div>
   </main>`, getUser(req), 'AdBlogger — площадка для рекламы у блогеров без посредников.'));
+});
+
+// ---------- Как это работает ----------
+app.get('/how-it-works', (req, res) => {
+  res.send(page(`Как это работает — ${BRAND}`, `
+  <main style="max-width:820px;">
+    <h1>Как это работает</h1>
+    <div class="card"><h2>Для брендов</h2>
+      <p>1. Зарегистрируйтесь как бренд.</p>
+      <p>2. Выберите блогера в каталоге — посмотрите аудиторию, платформу, цену и рейтинг.</p>
+      <p>3. Отправьте заявку через чат.</p>
+      <p>4. Договоритесь напрямую. Комиссия 15% — только после подтверждённой сделки.</p>
+    </div>
+    <div class="card"><h2>Для блогеров</h2>
+      <p>1. Зарегистрируйтесь как блогер.</p>
+      <p>2. Заполните карточку: ниша, платформа, аудитория, цена, форматы, ссылка на канал.</p>
+      <p>3. После проверки модератором карточка появится в каталоге.</p>
+      <p>4. Отвечайте брендам в чате.</p>
+    </div>
+  </main>`, getUser(req)));
 });
 
 // ---------- Каталог ----------
@@ -813,7 +883,7 @@ app.get('/catalog', (req, res) => {
       grid.innerHTML = d.items.map(b=>\`
         <div class=\"card card-hover \${b.tariff==='featured'?'badge-featured':b.tariff==='top'?'badge-top':''}\" onclick=\"location.href='/blogger/\${b.id}'\" style=\"cursor:pointer;\">
           <div class=\"avatar\">\${esc(b.name[0].toUpperCase())}</div>
-          <h3 style=\"margin:12px 0 8px;font-family:'Manrope',sans-serif;\">\${esc(b.name)} \${b.status==='approved'?'<span class=\"verified\" title=\"Проверен\">✓</span>':''}</h3>
+          <h3 style=\"margin:12px 0 8px;font-family:'Manrope',sans-serif;\">\${esc(b.name)} <span class=\"verified\" title=\"Проверен\">✓</span></h3>
           <div><span class=\"tag\">\${esc(b.niche)}</span><span class=\"tag\">\${esc(b.platform)}</span></div>
           <div class=\"meta\" style=\"margin-top:10px;\">Аудитория: \${b.audience.toLocaleString('ru-RU')}</div>
           <div class=\"meta\">Форматы: \${esc(b.formats||'—')}</div>
@@ -864,11 +934,12 @@ app.get('/blogger/:id', (req, res) => {
       const app=document.getElementById('app');
       if(!r.ok){app.innerHTML='<div class="card">Блогер не найден</div>';return;}
       const b=await r.json();
+      const rev = await fetch('/api/bloggers/${req.params.id}/reviews').then(r=>r.json()).catch(()=>[]);
       app.innerHTML=\`
         <a href="/catalog" style="display:inline-block;margin-bottom:16px;font-weight:600;">← Назад в каталог</a>
         <div class="card">
           <div class="avatar" style="width:84px;height:84px;font-size:34px;margin-bottom:18px;">\${esc(b.name[0].toUpperCase())}</div>
-          <h1 style="margin-bottom:8px;">\${esc(b.name)} \${b.status==='approved'?'<span class=\"verified\">✓</span>':''}</h1>
+          <h1 style="margin-bottom:8px;">\${esc(b.name)} <span class="verified">✓</span></h1>
           <div><span class="tag">\${esc(b.niche)}</span><span class="tag">\${esc(b.platform)}</span></div>
           <p style="margin:18px 0;color:var(--muted);">\${esc(b.description||'Описание не указано.')}</p>
           <p class="meta">Аудитория: \${b.audience.toLocaleString('ru-RU')}</p>
@@ -878,7 +949,8 @@ app.get('/blogger/:id', (req, res) => {
           <p class="price" style="font-size:28px;margin:20px 0;">от \${b.price.toLocaleString('ru-RU')} ₽</p>
           <button class="btn" onclick="openContact()">Связаться</button>
           <button class="btn btn-outline" style="margin-left:8px;" onclick="reportProfile()">Пожаловаться</button>
-        </div>\`;
+        </div>
+        <div class="card"><h2>Отзывы (\${rev.length})</h2>\${rev.length?rev.map(r=>\`<div style=\"border-bottom:1px solid var(--border);padding:10px 0;\"><span class=\"rating\">★ \${r.rating}</span> <span class=\"meta\">\${new Date(r.created_at).toLocaleDateString('ru-RU')}</span><p class=\"meta\">\${esc(r.text||'')}</p></div>\`).join(''):'<p class=\"meta\">Отзывов пока нет</p>'}</div>\`;
       window.openContact=()=>{
         const brand=prompt('Ваш бренд / компания:'); if(!brand)return;
         const budget=prompt('Бюджет (₽):');
@@ -1087,10 +1159,12 @@ app.get('/cabinet', (req, res) => {
           <button class="btn btn-small btn-outline" onclick="openPass()">Сменить пароль</button>
           <button class="btn btn-small btn-danger" onclick="logout()">Выйти</button>
         </div></div>\`;
+      const refBlock = d.referral_code ? \`<div class="card"><h3 style="font-size:16px;margin-bottom:8px;">Реферальный код</h3><p class="meta">Ваш код: <strong>\${esc(d.referral_code)}</strong></p><p class="meta">Пригласите друга — он введёт код при регистрации.</p></div>\` : '';
+      const statsBlock = d.stats ? \`<div class="card"><h3 style="font-size:16px;margin-bottom:8px;">Статистика</h3><p class="meta">Заявок: \${d.stats.leads} • Сообщений: \${d.stats.messages}\${d.stats.reviews!==undefined?' • Отзывов: '+d.stats.reviews:''}</p><a class="btn btn-small btn-outline" href="/api/export/my-leads.csv" target="_blank">Экспорт заявок CSV</a></div>\` : '';
       if(me.role==='blogger'){
         if(!d.blogger){
           const pls = ${JSON.stringify(PLATFORMS)};
-          app.innerHTML=top+'<div class="card"><h2>Создать карточку блогера</h2><form id="cf" style="display:grid;gap:12px;"><input id="bn" placeholder="Имя" required /><input id="bni" placeholder="Ниша" required /><select id="bp" required><option value="">Выберите платформу</option>'+pls.map(p=>\`<option>\${p}</option>\`).join('')+'</select><input id="ba" type="number" placeholder="Аудитория" required /><input id="bpr" type="number" placeholder="Цена от" required /><input id="bf" placeholder="Форматы" /><input id="bc" placeholder="Ссылка на канал" /><textarea id="bd" rows="3" placeholder="О себе"></textarea><button class="btn" type="submit">Создать</button></form></div>';
+          app.innerHTML=top+refBlock+'<div class="card"><h2>Создать карточку блогера</h2><form id="cf" style="display:grid;gap:12px;"><input id="bn" placeholder="Имя" required /><input id="bni" placeholder="Ниша" required /><select id="bp" required><option value="">Выберите платформу</option>'+pls.map(p=>\`<option>\${p}</option>\`).join('')+'</select><input id="ba" type="number" placeholder="Аудитория" required /><input id="bpr" type="number" placeholder="Цена от" required /><input id="bf" placeholder="Форматы" /><input id="bc" placeholder="Ссылка на канал" /><textarea id="bd" rows="3" placeholder="О себе"></textarea><button class="btn" type="submit">Создать</button></form></div>';
           document.getElementById('cf').addEventListener('submit', async e=>{
             e.preventDefault();
             const r=await fetch('/api/bloggers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:bn.value,niche:bni.value,platform:bp.value,audience:Number(ba.value),price:Number(bpr.value),formats:bf.value,description:bd.value,channel_url:bc.value})});
@@ -1100,8 +1174,8 @@ app.get('/cabinet', (req, res) => {
         }
         const b=d.blogger;
         const pls = ${JSON.stringify(PLATFORMS)};
-        app.innerHTML=top+\`
-          <div class="card"><h2>\${esc(b.name)} \${b.status==='approved'?'<span class="verified">✓</span>':''}</h2>
+        app.innerHTML=top+refBlock+statsBlock+\`
+          <div class="card"><h2>\${esc(b.name)} <span class="verified">✓</span></h2>
             <div><span class="tag">\${esc(b.niche)}</span><span class="tag">\${esc(b.platform)}</span>
               \${b.status==='approved'?'<span class="tag ok">Одобрен</span>':'<span class="tag pending">На проверке</span>'}
             </div>
@@ -1140,7 +1214,7 @@ app.get('/cabinet', (req, res) => {
         window.toggleEdit = () => { const box = document.getElementById('editBox'); box.style.display = box.style.display === 'none' ? 'block' : 'none'; };
         d.leads.forEach(l=>loadMsgs(l.id));
       } else {
-        app.innerHTML=top+\`<div class="card"><h2>Заявки (\${d.leads.length})</h2>\${d.leads.length?d.leads.map(l=>renderLead(l,'brand')).join(''):'<p class="meta">Вы ещё не отправляли заявки. <a href="/catalog">В каталог</a></p>'}</div>\`;
+        app.innerHTML=top+refBlock+statsBlock+\`<div class="card"><h2>Заявки (\${d.leads.length})</h2>\${d.leads.length?d.leads.map(l=>renderLead(l,'brand')).join(''):'<p class="meta">Вы ещё не отправляли заявки. <a href="/catalog">В каталог</a></p>'}</div>\`;
         d.leads.forEach(l=>loadMsgs(l.id));
       }
     }
@@ -1242,6 +1316,16 @@ app.get('/admin', (req, res) => {
     window.setBrandVerify=async(id,v,b)=>{await api('/api/admin/brands/'+id+'/verify',{method:'POST',body:JSON.stringify({verified:v,big_brand:b})});render();};
     init();
   </script>`, getUser(req)));
+});
+
+// ---------- 404 ----------
+app.use((req, res) => {
+  res.status(404).send(page('404 — AdBlogger', `
+  <main style="max-width:520px;text-align:center;padding-top:80px;">
+    <h1 style="font-size:64px;margin-bottom:10px;">404</h1>
+    <p class="meta" style="margin-bottom:20px;">Страница не найдена</p>
+    <a class="btn" href="/">На главную</a>
+  </main>`, getUser(req)));
 });
 
 app.listen(PORT, () => {
