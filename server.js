@@ -5,8 +5,6 @@
 //    npm init -y
 //    npm install express better-sqlite3 bcryptjs jsonwebtoken cookie-parser nodemailer
 //    node server.js
-//  Открыть: http://localhost:3000
-//  Админ: admin@adblogger.local / Admin12345
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -131,7 +129,6 @@ if (process.env.SMTP_HOST && process.env.SMTP_USER) {
     secure: true,
     auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
   });
-  console.log('✅ SMTP настроен');
 }
 async function sendMail(to, subject, text) {
   if (!mailer || !to) return false;
@@ -174,7 +171,7 @@ setTimeout(backupDb, 10000);
   if (!db.prepare('SELECT id FROM users WHERE email=?').get(email)) {
     const hash = await bcrypt.hash(pass, 10);
     db.prepare("INSERT INTO users (role,email,password_hash,name,email_verified) VALUES ('superadmin',?,?,?,1)").run(email, hash, 'Главный администратор');
-    console.log('✅ Создан админ: admin@adblogger.local / Admin12345');
+    console.log('Создан админ: admin@adblogger.local / Admin12345');
   }
 })();
 
@@ -211,6 +208,7 @@ app.post('/api/register', async (req, res) => {
   log(u.id, name, 'register', `role=${role}`);
   res.json({ ok: true, user: u });
 });
+
 app.post('/api/login', async (req, res) => {
   if (!rateLimit(clientIp(req), 'login', 20)) return res.status(429).json({ error: 'Слишком много попыток входа' });
   const { email, password } = req.body;
@@ -219,6 +217,7 @@ app.post('/api/login', async (req, res) => {
   setCookie(res, signToken(u));
   res.json({ ok: true, user: { id: u.id, role: u.role, email: u.email, name: u.name } });
 });
+
 app.post('/api/logout', (req, res) => { res.clearCookie('auth'); res.json({ ok: true }); });
 app.get('/api/me', auth, (req, res) => { res.json({ user: db.prepare('SELECT id,role,email,name FROM users WHERE id=?').get(req.user.id) }); });
 
@@ -243,10 +242,11 @@ app.post('/api/forgot', async (req, res) => {
   const expires = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   db.prepare('UPDATE users SET reset_token=?, reset_expires=? WHERE id=?').run(token, expires, u.id);
   const link = `${SITE_URL}/reset?token=${token}`;
-  const sent = await sendMail(u.email, 'Сброс пароля — AdBlogger', `Здравствуйте!\n\nДля сброса пароля перейдите:\n${link}\n\nСсылка действует 1 час.`);
-  console.log('\n=== ВОССТАНОВЛЕНИЕ ПАРОЛЯ ===\nДля: ' + u.email + '\nСсылка: ' + link + '\n==============================\n');
+  const sent = await sendMail(u.email, 'Сброс пароля — AdBlogger', `Здравствуйте! Для сброса пароля перейдите: ${link}`);
+  console.log('Ссылка для сброса пароля:', link);
   res.json({ ok: true, note: sent ? 'Ссылка отправлена на email' : 'Почта не настроена — ссылка выведена в консоль' });
 });
+
 app.get('/reset', (req, res) => {
   const token = req.query.token;
   if (!token) return res.status(400).send('Нет токена');
@@ -257,6 +257,7 @@ app.get('/reset', (req, res) => {
   <form id="f" style="display:grid;gap:10px;"><input id="p1" type="password" placeholder="Новый пароль (мин. 6)" required /><input id="p2" type="password" placeholder="Повторите пароль" required /><button class="btn" type="submit">Сохранить</button><div id="err" style="color:#e5484d;font-size:13px;"></div></form></div></main>
   <script>f.addEventListener('submit', async e => { e.preventDefault(); if (p1.value !== p2.value) return err.textContent = 'Пароли не совпадают'; const r = await fetch('/api/reset', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ token: '${token}', password: p1.value }) }); const d = await r.json(); if (!r.ok) return err.textContent = d.error; alert('Пароль изменён'); location.href = '/auth'; });</script>`)));
 });
+
 app.post('/api/reset', async (req, res) => {
   const { token, password } = req.body;
   if (!token || !password || password.length < 6) return res.status(400).json({ error: 'Некорректные данные' });
@@ -440,8 +441,6 @@ app.get('/api/admin/stats', admin, (req, res) => {
 app.get('/api/admin/support', admin, (req, res) => res.json(db.prepare('SELECT * FROM support ORDER BY id DESC').all()));
 app.post('/api/admin/support/:id/close', admin, (req, res) => { db.prepare("UPDATE support SET status='closed' WHERE id=?").run(req.params.id); res.json({ ok: true }); });
 app.post('/api/admin/backup', admin, (req, res) => { backupDb(); res.json({ ok: true, note: 'Бэкап запущен' }); });
-
-// Заглушка оплаты
 app.post('/api/pay', auth, (req, res) => res.json({ error: 'Оплата скоро. Сейчас сайт бесплатный.' }));
 
 // ============================================================
@@ -586,7 +585,6 @@ function page(title, body, user = null) {
 }
 function getUser(req) { try { return jwt.verify(req.cookies.auth, JWT_SECRET); } catch { return null; } }
 
-// ---------- Главная ----------
 app.get('/', (req, res) => {
   res.send(page(`${BRAND} — реклама у блогеров`, `
   <main>
@@ -606,7 +604,6 @@ app.get('/', (req, res) => {
   </main>`, getUser(req)));
 });
 
-// ---------- Каталог ----------
 app.get('/catalog', (req, res) => {
   res.send(page(`Каталог — ${BRAND}`, `
   <main>
@@ -655,7 +652,6 @@ app.get('/catalog', (req, res) => {
   </script>`, getUser(req)));
 });
 
-// ---------- Тарифы ----------
 app.get('/pricing', (req, res) => {
   res.send(page(`Тарифы — ${BRAND}`, `
   <main>
@@ -671,7 +667,6 @@ app.get('/pricing', (req, res) => {
   </main>`, getUser(req)));
 });
 
-// ---------- Страница блогера ----------
 app.get('/blogger/:id', (req, res) => {
   res.send(page(`Блогер — ${BRAND}`, `
   <main id="app">Загрузка...</main>
@@ -706,7 +701,6 @@ app.get('/blogger/:id', (req, res) => {
   </script>`, getUser(req)));
 });
 
-// ---------- Страница бренда ----------
 app.get('/brand/:id', (req, res) => {
   res.send(page(`Бренд — ${BRAND}`, `
   <main id="app" style="max-width:720px;">Загрузка...</main>
@@ -732,7 +726,6 @@ app.get('/brand/:id', (req, res) => {
   </script>`, getUser(req)));
 });
 
-// ---------- О сайте / FAQ / Контакты / Оферта / Политика ----------
 app.get('/about', (req, res) => {
   res.send(page(`О сайте — ${BRAND}`, `
   <main style="max-width:820px;">
@@ -740,9 +733,9 @@ app.get('/about', (req, res) => {
     <div class="card"><p><strong>${BRAND}</strong> — площадка, где бренды находят блогеров для рекламы, а блогеры получают заявки. Комиссия 15% — только с состоявшихся сделок. Сейчас сайт бесплатный, оплата скоро.</p></div>
     <h2>Для брендов</h2><div class="card"><p>1. Зарегистрируйтесь как бренд.</p><p>2. Выберите блогера в каталоге.</p><p>3. Отправьте заявку через чат.</p><p>4. Договоритесь напрямую.</p></div>
     <h2>Для блогеров</h2><div class="card"><p>1. Зарегистрируйтесь как блогер.</p><p>2. Заполните карточку.</p><p>3. После проверки карточка появится в каталоге.</p><p>4. Отвечайте брендам в чате.</p></div>
-    <h2>Тарифы</h2><div class="card"><p>Бесплатно — карточка в каталоге. Топ — 500 ₽/мес. Выделенный — 1000 ₽/мес. Брендам Pro — 2000 ₽/мес. Оплата скоро.</p></div>
   </main>`, getUser(req)));
 });
+
 app.get('/faq', (req, res) => {
   const qa = [
     ['Сколько стоит размещение?', 'Бесплатно. Тарифы Топ (500 ₽/мес) и Выделенный (1000 ₽/мес) появятся в скором времени.'],
@@ -754,6 +747,7 @@ app.get('/faq', (req, res) => {
   ];
   res.send(page(`FAQ — ${BRAND}`, `<main style="max-width:820px;"><h1>Частые вопросы</h1>${qa.map(([q,a])=>`<div class="card"><h3 style="margin-bottom:6px;">${q}</h3><p class="meta">${a}</p></div>`).join('')}</main>`, getUser(req)));
 });
+
 app.get('/contacts', (req, res) => {
   res.send(page(`Контакты — ${BRAND}`, `
   <main style="max-width:720px;">
@@ -777,14 +771,15 @@ app.get('/contacts', (req, res) => {
     });
   </script>`, getUser(req)));
 });
+
 app.get('/terms', (req, res) => {
-  res.send(page(`Оферта — ${BRAND}`, `<main style="max-width:820px;"><h1>Публичная оферта</h1><div class="card"><p>${BRAND} — площадка, не являющаяся стороной сделки. Комиссия 15% с состоявшихся сделок. Тарифы: Топ 500 ₽/мес, Выделенный 1000 ₽/мес, Брендам Pro 2000 ₽/мес. Оплата скоро. Бесплатные бренды — до 3 заявок в месяц.</p></div></main>`, getUser(req)));
+  res.send(page(`Оферта — ${BRAND}`, `<main style="max-width:820px;"><h1>Публичная оферта</h1><div class="card"><p>${BRAND} — площадка, не являющаяся стороной сделки. Комиссия 15% с состоявшихся сделок. Тарифы: Топ 500 ₽/мес, Выделенный 1000 ₽/мес, Брендам Pro 2000 ₽/мес. Оплата скоро.</p></div></main>`, getUser(req)));
 });
+
 app.get('/privacy', (req, res) => {
   res.send(page(`Политика — ${BRAND}`, `<main style="max-width:820px;"><h1>Политика конфиденциальности</h1><div class="card"><p>Собираем: email, имя, пароль (в хэше), ссылку на канал, сообщения в чате, cookie сессии. Используем для работы аккаунта, связи бренда и блогера, уведомлений. Права: запросить копию, удалить аккаунт.</p></div></main>`, getUser(req)));
 });
 
-// ---------- Вход / регистрация ----------
 app.get('/auth', (req, res) => {
   res.send(page(`Вход — ${BRAND}`, `
   <main style="max-width:440px;">
@@ -836,7 +831,6 @@ app.get('/auth', (req, res) => {
   </script>`, getUser(req)));
 });
 
-// ---------- Кабинет ----------
 app.get('/cabinet', (req, res) => {
   res.send(page(`Кабинет — ${BRAND}`, `
   <main><div id="app">Загрузка...</div></main>
@@ -937,7 +931,6 @@ app.get('/cabinet', (req, res) => {
   </script>`, getUser(req)));
 });
 
-// ---------- Админка ----------
 app.get('/admin', (req, res) => {
   res.send(page(`Админка — ${BRAND}`, `
   <main><div id="app">Загрузка...</div></main>
@@ -970,7 +963,7 @@ app.get('/admin', (req, res) => {
       renderTab({pending, leads, brands, support, logs});
     }
     window.setTab=(t)=>{tab=t;render();};
-    window.doBackup=async()=>{await api('/api/admin/backup',{method:'POST'});alert('Бэкап запущен — файл появится в data/backups/');};
+    window.doBackup=async()=>{await api('/api/admin/backup',{method:'POST'});alert('Бэкап запущен');};
     function renderTab(data){
       const box=document.getElementById('tabContent');
       if(tab==='pending'){
