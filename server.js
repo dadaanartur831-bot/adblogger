@@ -1,8 +1,5 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8, исправлено)
-//  Запуск:
-//    npm install
-//    npm start
+//  AdBlogger — всё в одном файле (v8, мобильная версия)
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -441,13 +438,17 @@ app.post('/api/admin/support/:id/close', admin, (req, res) => { db.prepare("UPDA
 app.post('/api/admin/backup', admin, (req, res) => { backupDb(); res.json({ ok: true, note: 'Бэкап запущен' }); });
 app.post('/api/pay', auth, (req, res) => res.json({ error: 'Оплата скоро. Сейчас сайт бесплатный.' }));
 
+// ============================================================
+//  СТИЛИ (с мобильной адаптацией)
+// ============================================================
 const STYLE = `
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   :root{--ink:#0f1b2d;--muted:#64748b;--bg:#f1f5f9;--a1:#2563eb;--a2:#f97316;--soft:#e0ecff;--card:#fff;--radius:20px;--shadow:0 10px 40px rgba(15,27,45,.08);--shadow-hover:0 20px 60px rgba(37,99,235,.22);}
   *{box-sizing:border-box;margin:0;padding:0}
-  body{font-family:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:radial-gradient(1000px 500px at 85% -10%, rgba(37,99,235,.14), transparent 60%),radial-gradient(800px 400px at -10% 10%, rgba(249,115,22,.12), transparent 55%),var(--bg);color:var(--ink);line-height:1.55;-webkit-font-smoothing:antialiased;min-height:100vh}
+  html{-webkit-text-size-adjust:100%}
+  body{font-family:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:radial-gradient(1000px 500px at 85% -10%, rgba(37,99,235,.14), transparent 60%),radial-gradient(800px 400px at -10% 10%, rgba(249,115,22,.12), transparent 55%),var(--bg);color:var(--ink);line-height:1.55;-webkit-font-smoothing:antialiased;min-height:100vh;overflow-x:hidden}
   a{color:var(--a1);text-decoration:none}
   h1,h2,.logo,.hero h2,.price{font-family:'Manrope','Inter',sans-serif;letter-spacing:-.6px}
   main{max-width:1180px;margin:0 auto;padding:32px 22px 96px}
@@ -465,7 +466,7 @@ const STYLE = `
   .tag.pending{background:#fef3c7;color:#92400e}
   .tag.ok{background:#dcfce7;color:#166534}
   .price{font-weight:800;font-size:19px;font-family:'Manrope',sans-serif}
-  input,textarea,select{padding:13px 14px;border:1.5px solid #e2e8f0;border-radius:13px;font-family:inherit;font-size:14px;background:#fff;color:var(--ink);transition:border-color .15s,box-shadow .15s}
+  input,textarea,select{padding:13px 14px;border:1.5px solid #e2e8f0;border-radius:13px;font-family:inherit;font-size:14px;background:#fff;color:var(--ink);transition:border-color .15s,box-shadow .15s;width:100%}
   input:focus,textarea:focus,select:focus{outline:none;border-color:var(--a1);box-shadow:0 0 0 3px rgba(37,99,235,.15)}
   h1{font-size:34px;margin-bottom:18px}
   h2{font-size:22px;margin:28px 0 16px}
@@ -484,7 +485,7 @@ const STYLE = `
   .avatar{width:58px;height:58px;border-radius:18px;background:linear-gradient(135deg,var(--a1),var(--a2));color:#fff;display:grid;place-items:center;font-weight:800;font-size:22px;box-shadow:0 8px 22px rgba(37,99,235,.35)}
   .badge-featured{border:1.5px solid var(--a1);background:linear-gradient(180deg,#eff6ff,#fff 45%)}
   .badge-top{border:1.5px solid var(--a2);background:linear-gradient(180deg,#fff7ed,#fff 45%)}
-  .burger{display:none;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);color:#fff;width:42px;height:42px;border-radius:12px;cursor:pointer;font-size:18px}
+  .burger{display:none;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);color:#fff;width:42px;height:42px;border-radius:12px;cursor:pointer;font-size:18px;z-index:110}
   .notif-wrap{position:relative;display:inline-block}
   .notif-btn{position:relative;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);color:#fff;width:42px;height:42px;border-radius:12px;cursor:pointer;font-size:18px;display:grid;place-items:center}
   .notif-count{position:absolute;top:-5px;right:-5px;background:#e5484d;color:#fff;font-size:10px;min-width:18px;height:18px;border-radius:9px;display:none;align-items:center;justify-content:center;font-weight:700;padding:0 5px}
@@ -504,7 +505,40 @@ const STYLE = `
   .price-card li{padding:6px 0 6px 24px;position:relative}
   .price-card li::before{content:'✓';position:absolute;left:0;color:var(--a1);font-weight:700}
   .pricing{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:22px;margin-bottom:28px}
-  @media (max-width:720px){.burger{display:block}.notif-panel{width:290px}.hero{padding:44px 18px;border-radius:22px}.card,.step{padding:18px}h1{font-size:26px}}
+  @media (max-width:720px){
+    .burger{display:block}
+    header{padding:12px 14px !important}
+    #mainNav{display:none;position:absolute;top:100%;left:0;right:0;background:#1e293b;flex-direction:column;padding:12px;gap:8px;box-shadow:0 10px 30px rgba(0,0,0,.3);border-top:1px solid rgba(255,255,255,.1)}
+    #mainNav.open{display:flex}
+    #mainNav a{width:100%;text-align:center;padding:12px 14px !important;font-size:14px !important}
+    #mainNav .notif-wrap{width:100%;display:flex;justify-content:center}
+    .notif-panel{width:290px;right:50%;transform:translateX(50%)}
+    main{padding:18px 14px 70px}
+    .hero{padding:42px 18px;border-radius:22px;margin-bottom:24px}
+    .hero h2{font-size:26px;letter-spacing:-.8px}
+    .hero p{font-size:14px;margin-bottom:20px}
+    .hero .cta{flex-direction:column;align-items:stretch}
+    .hero .cta .btn{width:100%}
+    .steps{grid-template-columns:1fr;gap:14px;margin-bottom:24px}
+    .step{padding:18px}
+    .grid{grid-template-columns:1fr;gap:14px}
+    .card{padding:18px;border-radius:16px}
+    h1{font-size:26px;margin-bottom:14px}
+    h2{font-size:19px;margin:22px 0 12px}
+    .filters{flex-direction:column;align-items:stretch;padding:12px}
+    .filters input,.filters select{width:100% !important}
+    .pricing{grid-template-columns:1fr;gap:14px}
+    .price-card{padding:20px}
+    .price-card .amount{font-size:28px}
+    .avatar{width:50px;height:50px;font-size:20px;border-radius:15px}
+    .btn{padding:12px 18px;font-size:14px}
+    .btn-small{padding:8px 12px;font-size:12px}
+    footer{padding:28px 18px;margin-top:40px}
+    footer a{display:block;margin:6px 0}
+    main > div[style*="display:flex"][style*="gap:10px"]{flex-direction:column;align-items:stretch}
+    main > div[style*="display:flex"][style*="gap:10px"] input,
+    main > div[style*="display:flex"][style*="gap:10px"] select{width:100% !important}
+  }
 </style>`;
 
 const LOGO = `
@@ -541,9 +575,9 @@ const HEADER = (user) => `
 </header>
 <style>
   @media (max-width:720px){
-    #mainNav{display:none;position:absolute;top:100%;left:0;right:0;background:#1e293b;flex-direction:column;padding:12px;gap:8px;box-shadow:0 10px 30px rgba(0,0,0,.3)}
+    #mainNav{display:none;position:absolute;top:100%;left:0;right:0;background:#1e293b;flex-direction:column;padding:12px;gap:8px;box-shadow:0 10px 30px rgba(0,0,0,.3);border-top:1px solid rgba(255,255,255,.1)}
     #mainNav.open{display:flex}
-    #mainNav a{width:100%;text-align:center}
+    #mainNav a{width:100%;text-align:center;padding:12px 14px !important;font-size:14px !important}
   }
 </style>`;
 
@@ -603,7 +637,7 @@ app.get('/catalog', (req, res) => {
   res.send(page(`Каталог — ${BRAND}`, `
   <main>
     <h1>Каталог блогеров</h1>
-    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:22px;background:#fff;padding:16px;border-radius:20px;box-shadow:var(--shadow);">
+    <div class="filters" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:22px;background:#fff;padding:16px;border-radius:20px;box-shadow:var(--shadow);">
       <input id="search" placeholder="Поиск..." />
       <select id="niche"><option value="">Все ниши</option></select>
       <select id="platform"><option value="">Все платформы</option></select>
