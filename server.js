@@ -1,10 +1,8 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8)
-//  Тарифы и комиссия видны, оплата — заглушка «скоро»
+//  AdBlogger — всё в одном файле (v8, исправлено)
 //  Запуск:
-//    npm init -y
-//    npm install express better-sqlite3 bcryptjs jsonwebtoken cookie-parser nodemailer
-//    node server.js
+//    npm install
+//    npm start
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -255,7 +253,7 @@ app.get('/reset', (req, res) => {
   res.send(page('Сброс пароля', `
   <main style="max-width:420px;"><div class="card"><h1 style="font-size:22px;">Новый пароль</h1>
   <form id="f" style="display:grid;gap:10px;"><input id="p1" type="password" placeholder="Новый пароль (мин. 6)" required /><input id="p2" type="password" placeholder="Повторите пароль" required /><button class="btn" type="submit">Сохранить</button><div id="err" style="color:#e5484d;font-size:13px;"></div></form></div></main>
-  <script>f.addEventListener('submit', async e => { e.preventDefault(); if (p1.value !== p2.value) return err.textContent = 'Пароли не совпадают'; const r = await fetch('/api/reset', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ token: '${token}', password: p1.value }) }); const d = await r.json(); if (!r.ok) return err.textContent = d.error; alert('Пароль изменён'); location.href = '/auth'; });</script>`)));
+  <script>f.addEventListener('submit', async e => { e.preventDefault(); if (p1.value !== p2.value) return err.textContent = 'Пароли не совпадают'; const r = await fetch('/api/reset', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ token: '${token}', password: p1.value }) }); const d = await r.json(); if (!r.ok) return err.textContent = d.error; alert('Пароль изменён'); location.href = '/auth'; });</script>`));
 });
 
 app.post('/api/reset', async (req, res) => {
@@ -443,9 +441,6 @@ app.post('/api/admin/support/:id/close', admin, (req, res) => { db.prepare("UPDA
 app.post('/api/admin/backup', admin, (req, res) => { backupDb(); res.json({ ok: true, note: 'Бэкап запущен' }); });
 app.post('/api/pay', auth, (req, res) => res.json({ error: 'Оплата скоро. Сейчас сайт бесплатный.' }));
 
-// ============================================================
-//  СТИЛИ
-// ============================================================
 const STYLE = `
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
