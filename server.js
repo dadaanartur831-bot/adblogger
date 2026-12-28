@@ -1,8 +1,7 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8.7)
-//  + минимум 1000 подписчиков, ссылка на канал обязательна
-//  + «Стать блогером», «Для брендов», избранное, отзывы,
-//    фильтр «Проверен», публичная статистика
+//  AdBlogger — всё в одном файле (v8.8)
+//  Исправлена регистрация, минимум 1000 подписчиков,
+//  ссылка на канал обязательна, избранное, отзывы, статистика
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -312,7 +311,7 @@ app.post('/api/reset', async (req, res) => {
 });
 
 app.get('/api/bloggers', (req, res) => {
-  const { q, niche, platform, min_price, max_price, sort, verified, page = 1, limit = 12 } = req.query;
+  const { q, niche, platform, min_price, max_price, sort, page = 1, limit = 12 } = req.query;
   const where = ["status='approved'"]; const params = [];
   if (q) { where.push('(name LIKE ? OR description LIKE ?)'); params.push(`%${q}%`, `%${q}%`); }
   if (niche) { where.push('niche=?'); params.push(niche); }
@@ -339,8 +338,8 @@ app.post('/api/bloggers', auth, (req, res) => {
   if (req.user.role !== 'blogger') return res.status(403).json({ error: 'Только для блогеров' });
   const { name, niche, platform, audience, price, formats, description, channel_url } = req.body;
   if (!name || !niche || !platform || !audience || !price) return res.status(400).json({ error: 'Заполните поля' });
-  if (Number(audience) < MIN_AUDIENCE) return res.status(400).json({ error: `Минимум ${MIN_AUDIENCE} подписчиков для размещения` });
-  if (!channel_url || !/^https?:\/\//i.test(channel_url)) return res.status(400).json({ error: 'Укажите ссылку на канал (http:// или https://)' });
+  if (Number(audience) < MIN_AUDIENCE) return res.status(400).json({ error: `Минимум ${MIN_AUDIENCE} подписчиков` });
+  if (!channel_url || !/^https?:\/\//i.test(channel_url)) return res.status(400).json({ error: 'Укажите ссылку на канал' });
   if (db.prepare('SELECT id FROM bloggers WHERE user_id=?').get(req.user.id)) return res.status(400).json({ error: 'Карточка уже есть' });
   const info = db.prepare(`INSERT INTO bloggers (user_id,name,niche,platform,audience,price,formats,description,channel_url,status) VALUES (?,?,?,?,?,?,?,?,?,'pending')`).run(req.user.id, name, niche, platform, Number(audience), Number(price), formats||'', description||'', channel_url||'');
   log(req.user.id, req.user.email, 'create_blogger', `id=${info.lastInsertRowid}`);
@@ -1146,25 +1145,42 @@ app.get('/auth', (req, res) => {
     </div>
   </main>
   <script>
-    let mode='login';
-    t1.onclick=()=>{mode='login';t1.className='btn btn-small';t2.className='btn btn-small btn-outline';roleBlock.hidden=true;sb.textContent='Войти';};
-    t2.onclick=()=>{mode='register';t2.className='btn btn-small';t1.className='btn btn-small btn-outline';roleBlock.hidden=false;sb.textContent='Зарегистрироваться';};
-    f.addEventListener('submit', async e=>{
+    var mode='login';
+    var t1=document.getElementById('t1');
+    var t2=document.getElementById('t2');
+    var roleBlock=document.getElementById('roleBlock');
+    var sb=document.getElementById('sb');
+    var f=document.getElementById('f');
+    var err=document.getElementById('err');
+
+    t1.onclick=function(){mode='login';t1.className='btn btn-small';t2.className='btn btn-small btn-outline';roleBlock.hidden=true;sb.textContent='Войти';};
+    t2.onclick=function(){mode='register';t2.className='btn btn-small';t1.className='btn btn-small btn-outline';roleBlock.hidden=false;sb.textContent='Зарегистрироваться';};
+
+    f.addEventListener('submit', async function(e){
       e.preventDefault();
-      const body={email:email.value,password:pass.value,name:name.value};
-      if(mode==='register'){body.role=role.value;}
-      const r=await fetch(mode==='register'?'/api/register':'/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-      const d=await r.json();
-      if(!r.ok){err.textContent=d.error||'Ошибка';return;}
-      location.href='/cabinet';
+      err.textContent='';
+      var nm=document.getElementById('name').value.trim();
+      var em=document.getElementById('email').value.trim();
+      var pw=document.getElementById('pass').value;
+      var rl=document.getElementById('role').value;
+      if(!nm||!em||!pw){err.textContent='Заполните поля';return;}
+      var body={email:em,password:pw,name:nm};
+      if(mode==='register') body.role=rl;
+      try {
+        var r=await fetch(mode==='register'?'/api/register':'/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        var d=await r.json();
+        if(!r.ok){err.textContent=d.error||'Ошибка';return;}
+        location.href='/cabinet';
+      } catch(ex){ err.textContent='Ошибка сети'; }
     });
-    document.getElementById('forgotLink').addEventListener('click', async e => {
+
+    document.getElementById('forgotLink').addEventListener('click', async function(e){
       e.preventDefault();
-      const em = prompt('Введите email, указанный при регистрации:');
-      if (!em) return;
-      const r = await fetch('/api/forgot', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ email: em }) });
-      const d = await r.json();
-      alert(d.note || 'Если такой email есть — ссылка выведена в консоль сервера.');
+      var em=prompt('Введите email, указанный при регистрации:');
+      if(!em)return;
+      var r=await fetch('/api/forgot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:em})});
+      var d=await r.json();
+      alert(d.note||'Если такой email есть — ссылка в консоли.');
     });
   </script>`, getUser(req)));
 });
