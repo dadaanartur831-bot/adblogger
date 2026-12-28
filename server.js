@@ -1,8 +1,8 @@
 // ============================================================
-//  AdBlogger — всё в одном файле (v8.6)
-//  Убраны рефералы, исправлена регистрация,
-//  кнопки «Принять / Отклонить» для заявок,
-//  статусы заявок, тёмная тема, платформы, ссылка на канал
+//  AdBlogger — всё в одном файле (v8.7)
+//  + минимум 1000 подписчиков, ссылка на канал обязательна
+//  + «Стать блогером», «Для брендов», избранное, отзывы,
+//    фильтр «Проверен», публичная статистика
 // ============================================================
 const express = require('express');
 const Database = require('better-sqlite3');
@@ -20,6 +20,7 @@ const JWT_SECRET = process.env.JWT_SECRET || 'dev_secret_change_me';
 const COMMISSION_RATE = 0.15;
 const BRAND = 'AdBlogger';
 const FREE_LEADS_LIMIT = 3;
+const MIN_AUDIENCE = 1000;
 const SITE_URL = process.env.SITE_URL || `http://localhost:${PORT}`;
 const SUPPORT_EMAIL = 'dadaan981@gmail.com';
 const PLATFORMS = ['YouTube', 'TikTok', 'Instagram', 'Telegram', 'Twitch', 'VK', 'Дзен'];
@@ -113,6 +114,12 @@ db.exec(`
     text TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+  CREATE TABLE IF NOT EXISTS favorites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    blogger_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
   CREATE TABLE IF NOT EXISTS logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     actor_id INTEGER,
@@ -143,6 +150,7 @@ ensureColumn('users', 'reset_expires', 'TEXT');
 ensureColumn('users', 'theme', "TEXT DEFAULT 'light'");
 ensureColumn('bloggers', 'rating', 'REAL DEFAULT 0');
 ensureColumn('bloggers', 'reviews', 'INTEGER DEFAULT 0');
+ensureColumn('bloggers', 'channel_url', 'TEXT');
 ensureColumn('leads', 'commission_paid', 'INTEGER DEFAULT 0');
 ensureColumn('messages', 'read_at', 'TEXT');
 
@@ -304,7 +312,7 @@ app.post('/api/reset', async (req, res) => {
 });
 
 app.get('/api/bloggers', (req, res) => {
-  const { q, niche, platform, min_price, max_price, sort, page = 1, limit = 12 } = req.query;
+  const { q, niche, platform, min_price, max_price, sort, verified, page = 1, limit = 12 } = req.query;
   const where = ["status='approved'"]; const params = [];
   if (q) { where.push('(name LIKE ? OR description LIKE ?)'); params.push(`%${q}%`, `%${q}%`); }
   if (niche) { where.push('niche=?'); params.push(niche); }
@@ -331,6 +339,8 @@ app.post('/api/bloggers', auth, (req, res) => {
   if (req.user.role !== 'blogger') return res.status(403).json({ error: 'Только для блогеров' });
   const { name, niche, platform, audience, price, formats, description, channel_url } = req.body;
   if (!name || !niche || !platform || !audience || !price) return res.status(400).json({ error: 'Заполните поля' });
+  if (Number(audience) < MIN_AUDIENCE) return res.status(400).json({ error: `Минимум ${MIN_AUDIENCE} подписчиков для размещения` });
+  if (!channel_url || !/^https?:\/\//i.test(channel_url)) return res.status(400).json({ error: 'Укажите ссылку на канал (http:// или https://)' });
   if (db.prepare('SELECT id FROM bloggers WHERE user_id=?').get(req.user.id)) return res.status(400).json({ error: 'Карточка уже есть' });
   const info = db.prepare(`INSERT INTO bloggers (user_id,name,niche,platform,audience,price,formats,description,channel_url,status) VALUES (?,?,?,?,?,?,?,?,?,'pending')`).run(req.user.id, name, niche, platform, Number(audience), Number(price), formats||'', description||'', channel_url||'');
   log(req.user.id, req.user.email, 'create_blogger', `id=${info.lastInsertRowid}`);
@@ -342,6 +352,8 @@ app.put('/api/bloggers', auth, (req, res) => {
   if (!b) return res.status(404).json({ error: 'Карточка не найдена' });
   const { name, niche, platform, audience, price, formats, description, channel_url } = req.body;
   if (!name || !niche || !platform || !audience || !price) return res.status(400).json({ error: 'Заполните обязательные поля' });
+  if (Number(audience) < MIN_AUDIENCE) return res.status(400).json({ error: `Минимум ${MIN_AUDIENCE} подписчиков` });
+  if (!channel_url || !/^https?:\/\//i.test(channel_url)) return res.status(400).json({ error: 'Укажите ссылку на канал' });
   db.prepare('UPDATE bloggers SET name=?, niche=?, platform=?, audience=?, price=?, formats=?, description=?, channel_url=? WHERE id=?')
     .run(name, niche, platform, Number(audience), Number(price), formats||'', description||'', channel_url||'', b.id);
   log(req.user.id, req.user.email, 'edit_blogger', `id=${b.id}`);
@@ -397,7 +409,6 @@ app.post('/api/leads/:id/read', auth, canAccessLead, (req, res) => {
   res.json({ ok: true });
 });
 
-// ---------- Статусы заявок: принять / отклонить / завершить ----------
 app.post('/api/leads/:id/accept', auth, canAccessLead, (req, res) => {
   if (req.sender !== 'blogger' && req.sender !== 'mod') return res.status(403).json({ error: 'Только блогер может принять' });
   db.prepare("UPDATE leads SET status='accepted' WHERE id=?").run(req.lead.id);
@@ -464,6 +475,21 @@ app.post('/api/reviews', auth, (req, res) => {
 
 app.get('/api/bloggers/:id/reviews', (req, res) => {
   res.json(db.prepare('SELECT rating, text, created_at FROM reviews WHERE blogger_id=? ORDER BY id DESC LIMIT 20').all(req.params.id));
+});
+
+app.post('/api/favorites/:bloggerId', auth, (req, res) => {
+  if (req.user.role !== 'brand') return res.status(403).json({ error: 'Только для брендов' });
+  const b = db.prepare('SELECT id FROM bloggers WHERE id=?').get(req.params.bloggerId);
+  if (!b) return res.status(404).json({ error: 'Блогер не найден' });
+  const existing = db.prepare('SELECT id FROM favorites WHERE user_id=? AND blogger_id=?').get(req.user.id, b.id);
+  if (existing) { db.prepare('DELETE FROM favorites WHERE id=?').run(existing.id); return res.json({ ok: true, action: 'removed' }); }
+  db.prepare('INSERT INTO favorites (user_id,blogger_id) VALUES (?,?)').run(req.user.id, b.id);
+  res.json({ ok: true, action: 'added' });
+});
+app.get('/api/favorites', auth, (req, res) => {
+  if (req.user.role !== 'brand') return res.json({ items: [] });
+  const rows = db.prepare('SELECT b.* FROM favorites f JOIN bloggers b ON b.id=f.blogger_id WHERE f.user_id=? ORDER BY f.id DESC').all(req.user.id);
+  res.json({ items: rows });
 });
 
 app.get('/api/notifications', auth, (req, res) => {
@@ -540,6 +566,14 @@ app.post('/api/admin/support/:id/close', admin, (req, res) => { db.prepare("UPDA
 app.get('/api/admin/reports', admin, (req, res) => res.json(db.prepare('SELECT * FROM reports ORDER BY id DESC').all()));
 app.post('/api/admin/reports/:id/close', admin, (req, res) => { db.prepare("UPDATE reports SET status='closed' WHERE id=?").run(req.params.id); res.json({ ok: true }); });
 app.post('/api/admin/backup', admin, (req, res) => { backupDb(); res.json({ ok: true, note: 'Бэкап запущен' }); });
+app.get('/api/stats', (req, res) => {
+  res.json({
+    bloggers: db.prepare("SELECT COUNT(*) c FROM bloggers WHERE status='approved'").get().c,
+    brands: db.prepare("SELECT COUNT(*) c FROM users WHERE role='brand'").get().c,
+    leads: db.prepare("SELECT COUNT(*) c FROM leads").get().c,
+    done: db.prepare("SELECT COUNT(*) c FROM leads WHERE status='done'").get().c
+  });
+});
 app.post('/api/pay', auth, (req, res) => res.json({ error: 'Оплата скоро. Сейчас сайт бесплатный.' }));
 
 // ============================================================
@@ -674,8 +708,9 @@ const HEADER = (user) => `
   <nav id="mainNav" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
     <a href="/" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Главная</a>
     <a href="/catalog" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Каталог</a>
+    <a href="/for-bloggers" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Стать блогером</a>
+    <a href="/for-brands" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Для брендов</a>
     <a href="/pricing" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Тарифы</a>
-    <a href="/about" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">О сайте</a>
     <a href="/faq" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">FAQ</a>
     <a href="/contacts" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Контакты</a>
     ${user && ['superadmin','moderator'].includes(user.role) ? '<a href="/admin" style="color:#e2e8f0;text-decoration:none;padding:8px 13px;border-radius:11px;background:rgba(255,255,255,.06);font-size:13px;font-weight:500;">Админка</a>' : ''}
@@ -729,7 +764,7 @@ const FOOTER = `
 <footer>
   <div style="font-weight:800;font-size:15px;color:#fff;margin-bottom:6px;font-family:'Manrope',sans-serif;">AdBlogger — реклама у блогеров</div>
   <div style="margin-top:10px;">
-    <a href="/about">О сайте</a><a href="/faq">FAQ</a><a href="/contacts">Контакты</a><a href="/terms">Оферта</a><a href="/privacy">Политика</a>
+    <a href="/about">О сайте</a><a href="/faq">FAQ</a><a href="/for-bloggers">Стать блогером</a><a href="/for-brands">Для брендов</a><a href="/contacts">Контакты</a><a href="/terms">Оферта</a><a href="/privacy">Политика</a>
   </div>
   <div style="margin-top:14px;opacity:.7;">© ${new Date().getFullYear()} AdBlogger</div>
 </footer>`;
@@ -765,6 +800,12 @@ function getUser(req) { try { return jwt.verify(req.cookies.auth, JWT_SECRET); }
 
 // ---------- Главная ----------
 app.get('/', (req, res) => {
+  const stats = {
+    bloggers: db.prepare("SELECT COUNT(*) c FROM bloggers WHERE status='approved'").get().c,
+    brands: db.prepare("SELECT COUNT(*) c FROM users WHERE role='brand'").get().c,
+    leads: db.prepare("SELECT COUNT(*) c FROM leads").get().c,
+    done: db.prepare("SELECT COUNT(*) c FROM leads WHERE status='done'").get().c
+  };
   res.send(page(`${BRAND} — реклама у блогеров`, `
   <main>
     <div class="hero">
@@ -780,7 +821,55 @@ app.get('/', (req, res) => {
       <div class="step"><div class="ic">✨</div><h3>Для блогеров</h3><p>Заполните форму, укажите нишу, платформу и цену. После проверки карточка появится в каталоге.</p></div>
       <div class="step"><div class="ic">💸</div><h3>Комиссия 15%</h3><p>Мы берём процент только с состоявшихся сделок. Сейчас сайт бесплатный — оплата скоро.</p></div>
     </div>
+    <div class="card" style="text-align:center;">
+      <p class="meta">На площадке: <strong>${stats.bloggers}</strong> блогеров • <strong>${stats.brands}</strong> брендов • <strong>${stats.leads}</strong> заявок • <strong>${stats.done}</strong> сделок</p>
+    </div>
   </main>`, getUser(req), 'AdBlogger — площадка для рекламы у блогеров без посредников.'));
+});
+
+// ---------- Стать блогером ----------
+app.get('/for-bloggers', (req, res) => {
+  res.send(page(`Стать блогером — ${BRAND}`, `
+  <main style="max-width:820px;">
+    <div class="hero" style="padding:50px 20px;">
+      <h2>Получай рекламу от брендов</h2>
+      <p>Заполни карточку — бренды сами найдут тебя. Бесплатно. Комиссия только со сделки.</p>
+      <div class="cta"><a class="btn" href="/auth">Зарегистрироваться как блогер →</a></div>
+    </div>
+    <div class="steps">
+      <div class="step"><div class="ic">📝</div><h3>Заполни карточку</h3><p>Ниша, платформа, аудитория, цена, ссылка на канал.</p></div>
+      <div class="step"><div class="ic">✅</div><h3>Пройди проверку</h3><p>Модератор одобрит карточку до 24 часов.</p></div>
+      <div class="step"><div class="ic">💬</div><h3>Отвечай брендам</h3><p>Заявки приходят в кабинет. Общайся в чате.</p></div>
+    </div>
+    <div class="card"><h2>Что нужно для размещения</h2>
+      <p class="meta">• Аудитория от ${MIN_AUDIENCE} подписчиков</p>
+      <p class="meta">• Ссылка на канал (YouTube, TikTok, Telegram, Instagram и т.д.)</p>
+      <p class="meta">• Ниша, платформа, цена</p>
+    </div>
+    <div class="card"><h2>Шаблон сообщения для приглашения</h2>
+      <p class="meta" style="white-space:pre-wrap;">Привет! Запустил площадку AdBlogger — каталог блогеров для рекламы. Размещение бесплатное. Бренды находят блогеров, отправляют заявки, ты отвечаешь в чате. Зарегистрируйся: ${SITE_URL}/auth</p>
+    </div>
+  </main>`, getUser(req), 'Стать блогером на AdBlogger — бесплатное размещение, заявки от брендов.'));
+});
+
+// ---------- Для брендов ----------
+app.get('/for-brands', (req, res) => {
+  res.send(page(`Для брендов — ${BRAND}`, `
+  <main style="max-width:820px;">
+    <div class="hero" style="padding:50px 20px;">
+      <h2>Найди блогера за 5 минут</h2>
+      <p>Каталог блогеров с фильтрами по нише, платформе и цене. Отправь заявку — блогер ответит в чате.</p>
+      <div class="cta"><a class="btn" href="/catalog">Смотреть каталог →</a><a class="btn btn-outline" href="/auth">Войти / Регистрация</a></div>
+    </div>
+    <div class="steps">
+      <div class="step"><div class="ic">🔍</div><h3>Выбери блогера</h3><p>Фильтры по нише, платформе, цене, рейтингу.</p></div>
+      <div class="step"><div class="ic">📨</div><h3>Отправь заявку</h3><p>Опиши бюджет и задачу — блогер увидит в кабинете.</p></div>
+      <div class="step"><div class="ic">🤝</div><h3>Договорись напрямую</h3><p>Без агентств и посредников. Комиссия только со сделки.</p></div>
+    </div>
+    <div class="card"><h2>Шаблон сообщения для бренда</h2>
+      <p class="meta" style="white-space:pre-wrap;">Здравствуйте! Я запустил AdBlogger — площадку, где бренды находят блогеров для рекламы. Комиссию беру только с состоявшейся сделки. Могу бесплатно подобрать 2–3 блогеров под ваш бюджет. Заходите: ${SITE_URL}</p>
+    </div>
+  </main>`, getUser(req), 'AdBlogger для брендов — найди блогера за 5 минут.'));
 });
 
 // ---------- Каталог ----------
@@ -881,6 +970,7 @@ app.get('/blogger/:id', (req, res) => {
           \${b.channel_url?\`<p style=\"margin-top:10px;\"><a href=\"\${esc(b.channel_url)}\" target=\"_blank\" rel=\"noopener\">🔗 Ссылка на канал</a></p>\`:''}
           <p class="price" style="font-size:28px;margin:20px 0;">от \${b.price.toLocaleString('ru-RU')} ₽</p>
           <button class="btn" onclick="openContact()">Связаться</button>
+          <button class="btn btn-outline" style="margin-left:8px;" onclick="favToggle()">❤️ В избранное</button>
           <button class="btn btn-outline" style="margin-left:8px;" onclick="reportProfile()">Пожаловаться</button>
         </div>
         <div class="card"><h2>Отзывы (\${rev.length})</h2>\${rev.length?rev.map(r=>\`<div style=\"border-bottom:1px solid var(--border);padding:10px 0;\"><span class=\"rating\">★ \${r.rating}</span> <span class=\"meta\">\${new Date(r.created_at).toLocaleDateString('ru-RU')}</span><p class=\"meta\">\${esc(r.text||'')}</p></div>\`).join(''):'<p class=\"meta\">Отзывов пока нет</p>'}</div>\`;
@@ -890,6 +980,10 @@ app.get('/blogger/:id', (req, res) => {
         const msg=prompt('Сообщение:'); if(!msg)return;
         fetch('/api/leads',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({blogger_id:b.id,budget:Number(budget)||0,message:msg})})
           .then(r=>r.json().then(d=>{if(r.ok){alert('Заявка отправлена!');location.href='/cabinet';}else alert(d.error||'Ошибка');}));
+      };
+      window.favToggle=()=>{
+        fetch('/api/favorites/'+b.id,{method:'POST'})
+          .then(r=>r.json().then(d=>{if(r.ok)alert(d.action==='added'?'Добавлено в избранное':'Удалено из избранного');else alert(d.error||'Ошибка');}));
       };
       window.reportProfile=()=>{
         const reason=prompt('Причина жалобы:'); if(!reason)return;
@@ -943,6 +1037,7 @@ app.get('/faq', (req, res) => {
     ['Как я получу деньги от бренда?', 'Напрямую. Сайт не участвует в расчётах.'],
     ['Сколько заявок можно отправить бесплатно?', '3 заявки в месяц. Pro-тариф (2000 ₽/мес) — безлимит, скоро.'],
     ['Вы берёте комиссию?', '15% с состоявшихся сделок. Оплата комиссии пока не подключена.'],
+    ['Сколько нужно подписчиков?', `Минимум ${MIN_AUDIENCE} подписчиков для размещения в каталоге.`],
     ['Как с вами связаться?', `Через форму на странице «Контакты» или по почте ${SUPPORT_EMAIL}.`]
   ];
   res.send(page(`FAQ — ${BRAND}`, `<main style="max-width:820px;"><h1>Частые вопросы</h1>${qa.map(([q,a])=>`<div class="card"><h3 style="margin-bottom:6px;">${q}</h3><p class="meta">${a}</p></div>`).join('')}</main>`, getUser(req)));
@@ -1095,7 +1190,7 @@ app.get('/cabinet', (req, res) => {
       if(me.role==='blogger'){
         if(!d.blogger){
           const pls = ${JSON.stringify(PLATFORMS)};
-          app.innerHTML=top+'<div class="card"><h2>Создать карточку блогера</h2><form id="cf" style="display:grid;gap:12px;"><input id="bn" placeholder="Имя" required /><input id="bni" placeholder="Ниша" required /><select id="bp" required><option value="">Выберите платформу</option>'+pls.map(p=>\`<option>\${p}</option>\`).join('')+'</select><input id="ba" type="number" placeholder="Аудитория" required /><input id="bpr" type="number" placeholder="Цена от" required /><input id="bf" placeholder="Форматы" /><input id="bc" placeholder="Ссылка на канал" /><textarea id="bd" rows="3" placeholder="О себе"></textarea><button class="btn" type="submit">Создать</button></form></div>';
+          app.innerHTML=top+'<div class="card"><h2>Создать карточку блогера</h2><form id="cf" style="display:grid;gap:12px;"><input id="bn" placeholder="Имя" required /><input id="bni" placeholder="Ниша" required /><select id="bp" required><option value="">Выберите платформу</option>'+pls.map(p=>\`<option>\${p}</option>\`).join('')+'</select><input id="ba" type="number" min="'+${MIN_AUDIENCE}+'" placeholder="Аудитория (мин. '+${MIN_AUDIENCE}+')" required /><input id="bpr" type="number" placeholder="Цена от" required /><input id="bf" placeholder="Форматы" /><input id="bc" placeholder="Ссылка на канал (https://...)" required /><textarea id="bd" rows="3" placeholder="О себе"></textarea><button class="btn" type="submit">Создать</button></form></div>';
           document.getElementById('cf').addEventListener('submit', async e=>{
             e.preventDefault();
             const r=await fetch('/api/bloggers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:bn.value,niche:bni.value,platform:bp.value,audience:Number(ba.value),price:Number(bpr.value),formats:bf.value,description:bd.value,channel_url:bc.value})});
@@ -1122,10 +1217,10 @@ app.get('/cabinet', (req, res) => {
                 <input id="eName" placeholder="Имя" value="\${esc(b.name)}" required />
                 <input id="eNiche" placeholder="Ниша" value="\${esc(b.niche)}" required />
                 <select id="ePlatform" required>\${pls.map(p=>\`<option \${p===b.platform?'selected':''}>\${p}</option>\`).join('')}</select>
-                <input id="eAudience" type="number" placeholder="Аудитория" value="\${b.audience}" required />
+                <input id="eAudience" type="number" min="'+${MIN_AUDIENCE}+'" placeholder="Аудитория" value="\${b.audience}" required />
                 <input id="ePrice" type="number" placeholder="Цена от" value="\${b.price}" required />
                 <input id="eFormats" placeholder="Форматы" value="\${esc(b.formats||'')}" />
-                <input id="eChannel" placeholder="Ссылка на канал" value="\${esc(b.channel_url||'')}" />
+                <input id="eChannel" placeholder="Ссылка на канал" value="\${esc(b.channel_url||'')}" required />
                 <textarea id="eDesc" rows="3" placeholder="О себе">\${esc(b.description||'')}</textarea>
                 <div style="display:flex;gap:8px;">
                   <button class="btn btn-small" type="submit">Сохранить</button>
@@ -1145,7 +1240,9 @@ app.get('/cabinet', (req, res) => {
         window.toggleEdit = () => { const box = document.getElementById('editBox'); box.style.display = box.style.display === 'none' ? 'block' : 'none'; };
         d.leads.forEach(l=>loadMsgs(l.id));
       } else {
-        app.innerHTML=top+statsBlock+\`<div class="card"><h2>Заявки (\${d.leads.length})</h2>\${d.leads.length?d.leads.map(l=>renderLead(l,'brand')).join(''):'<p class="meta">Вы ещё не отправляли заявки. <a href="/catalog">В каталог</a></p>'}</div>\`;
+        const fav = await fetch('/api/favorites').then(r=>r.json()).catch(()=>({items:[]}));
+        const favHtml = fav.items && fav.items.length ? \`<div class="card"><h2>Избранные блогеры (\${fav.items.length})</h2><div class="grid">\${fav.items.map(b=>\`<div class="card card-hover" onclick="location.href='/blogger/\${b.id}'" style="cursor:pointer;"><div class="avatar">\${esc(b.name[0].toUpperCase())}</div><h3 style="margin:8px 0;">\${esc(b.name)}</h3><span class="tag">\${esc(b.niche)}</span><span class="tag">\${esc(b.platform)}</span><div class="price" style="margin-top:8px;">от \${b.price.toLocaleString('ru-RU')} ₽</div></div>\`).join('')}</div></div>\` : '';
+        app.innerHTML=top+statsBlock+favHtml+\`<div class="card"><h2>Заявки (\${d.leads.length})</h2>\${d.leads.length?d.leads.map(l=>renderLead(l,'brand')).join(''):'<p class="meta">Вы ещё не отправляли заявки. <a href="/catalog">В каталог</a></p>'}</div>\`;
         d.leads.forEach(l=>loadMsgs(l.id));
       }
     }
@@ -1158,6 +1255,9 @@ app.get('/cabinet', (req, res) => {
       }
       if(role==='brand' && l.status==='accepted'){
         actions = \`<div style="display:flex;gap:6px;margin-top:8px;"><button class="btn btn-small" onclick="leadDone(\${l.id})">Завершить сделку</button></div>\`;
+      }
+      if(role==='brand' && l.status==='done'){
+        actions = \`<div style="display:flex;gap:6px;margin-top:8px;"><button class="btn btn-small btn-outline" onclick="leaveReview(\${l.id})">Оставить отзыв</button></div>\`;
       }
       return \`<div style="border:1.5px solid var(--border);border-radius:16px;padding:18px;margin-bottom:14px;">
         <h3 style="font-family:'Manrope',sans-serif;">\${esc(t)} <span class="tag \${l.status}">\${st}</span></h3>
@@ -1183,6 +1283,7 @@ app.get('/cabinet', (req, res) => {
     window.leadAccept=async(id)=>{const r=await fetch('/api/leads/'+id+'/accept',{method:'POST'});if(r.ok)render();else alert('Ошибка');};
     window.leadDecline=async(id)=>{const r=await fetch('/api/leads/'+id+'/decline',{method:'POST'});if(r.ok)render();else alert('Ошибка');};
     window.leadDone=async(id)=>{const r=await fetch('/api/leads/'+id+'/done',{method:'POST'});if(r.ok)render();else alert('Ошибка');};
+    window.leaveReview=async(id)=>{const r=prompt('Оценка (1–5):');if(!r)return;const t=prompt('Текст отзыва (необязательно):')||'';const res=await fetch('/api/reviews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lead_id:id,rating:Number(r),text:t})});if(res.ok){alert('Отзыв оставлен');render();}else{const d=await res.json();alert(d.error||'Ошибка');}};
     window.logout=async()=>{await fetch('/api/logout',{method:'POST'});location.href='/';};
     window.openPass=()=>{const old=prompt('Старый пароль:');if(!old)return;const np=prompt('Новый пароль (мин. 6):');if(!np)return;fetch('/api/change-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({old_password:old,new_password:np})}).then(r=>r.json().then(d=>{if(r.ok)alert('Пароль изменён');else alert(d.error||'Ошибка');}));};
     window.payTariff=async(plan)=>{const r=await fetch('/api/pay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan})});const d=await r.json();alert(d.error||'Оплата скоро');};
